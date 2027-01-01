@@ -18,14 +18,15 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-costtracker}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-llm_cost_tracker}
-      # Fail-closed auth: both keys are required here. The API returns
-      # 503 on protected endpoints if keys are missing, unless
-      # LLM_COST_TRACKER_AUTH_DISABLED=true is set explicitly (local
-      # development only — never set it in a deployed environment).
+      # Fail-closed auth: both keys are required here; there is no
+      # unauthenticated development bypass. Local development uses an
+      # ordinary user API key (LLM_COST_TRACKER_USER_PROJECTS scopes it).
       LLM_COST_TRACKER_API_KEY: ${LLM_COST_TRACKER_API_KEY:?set LLM_COST_TRACKER_API_KEY}
       LLM_COST_TRACKER_ADMIN_API_KEY: ${LLM_COST_TRACKER_ADMIN_API_KEY:?set LLM_COST_TRACKER_ADMIN_API_KEY}
-      LLM_COST_TRACKER_AUTH_DISABLED: ${LLM_COST_TRACKER_AUTH_DISABLED:-false}
-    ports: ["8000:8000"]
+    # Loopback only by default: not published on all interfaces. This
+    # does NOT protect a deployment behind a reverse proxy or with a
+    # different network configuration — auth is the boundary there.
+    ports: ["127.0.0.1:8000:8000"]
     depends_on:
       db:
         condition: service_healthy

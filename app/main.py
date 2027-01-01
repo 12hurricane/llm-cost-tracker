@@ -4,11 +4,11 @@ Auth: set LLM_COST_TRACKER_API_KEY (user role) and/or
 LLM_COST_TRACKER_ADMIN_API_KEY (admin role) in the environment, then send
 `X-API-Key: <key>`. Pricing updates, budget creation and reservation
 recovery require the ADMIN key; other endpoints accept either key.
-/health stays open. FAIL-CLOSED: if neither key is set, protected
-endpoints return 503 unless LLM_COST_TRACKER_AUTH_DISABLED=true is set
-explicitly (local development only — never in production; configured
-keys always win over the flag; the dev bypass never grants admin
-access). Keys are compared in constant time and never stored.
+/health stays open. FAIL-CLOSED: if no credentials are configured,
+protected endpoints return 503. There is NO unauthenticated
+development bypass (removed in v0.4.3): local development uses an
+ordinary user API key with explicit project membership. Keys are
+compared in constant time and never stored.
 /health is liveness only; /ready validates auth configuration.
 """
 import hmac
@@ -36,7 +36,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.4.2", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.4.3", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -46,21 +46,19 @@ def _principal(x_api_key: str | None = Header(default=None)):
     except AuthConfigError as e:
         raise HTTPException(503, f"invalid auth configuration: {e}")
     if principal is not None and principal.role == "unconfigured":
-        raise HTTPException(503, "API auth is not configured: set principals/API keys "
-                                 "(or, local dev only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
+        raise HTTPException(503, "API auth is not configured: set principals/API keys")
     if principal is None:
         raise HTTPException(401, "missing or invalid X-API-Key")
     return principal
 
 def require_user(principal=Depends(_principal)):
-    if principal.role not in ("user", "admin", "disabled"):
+    if principal.role not in ("user", "admin"):
         raise HTTPException(403, "valid principal role required")
     return principal
 
 def require_admin(principal=Depends(_principal)):
-    # Exactly "admin". The explicit local-dev bypass ("disabled" role)
-    # may use user endpoints locally but NEVER admin endpoints, and no
-    # unknown/missing role is ever treated as admin.
+    # Exactly "admin". No unknown/missing role is ever treated as
+    # admin, and there is no development bypass role.
     if principal.role != "admin":
         raise HTTPException(403, "admin API key required")
     return principal
@@ -127,8 +125,8 @@ def health():
 
 @app.get("/ready")
 def ready():
-    """Readiness: 200 only if auth config is valid (or explicit local
-    dev mode); 503 on invalid/unconfigured auth. No secrets exposed."""
+    """Readiness: 200 only if auth config is valid and configured;
+    503 on invalid/unconfigured auth. No secrets exposed."""
     try:
         mode = validate_auth_config()
     except AuthConfigError as e:
@@ -185,7 +183,7 @@ def list_usage(project_id: str | None = None, user_id: str | None = None, limit:
                principal=Depends(require_user)):
     if project_id: _check_project(principal, project_id)
     if user_id: _check_user(principal, user_id)
-    allowed = None if principal.role in ("admin", "disabled") else list(principal.projects)
+    allowed = None if principal.role == "admin" else list(principal.projects)
     return tracker.list_usage(project_id, user_id, limit, project_ids=allowed)
 
 
@@ -210,7 +208,7 @@ def set_budget(body: BudgetIn):
 @app.get("/budgets")
 def budgets(principal=Depends(require_user)):
     rows = tracker.list_budgets()
-    if principal.role in ("admin", "disabled"):
+    if principal.role == "admin":
         return rows
     return [b for b in rows if (b["scope"] == "project" and principal.can_project(b["scope_id"]))
             or (b["scope"] == "user" and principal.can_user(b["scope_id"]))]

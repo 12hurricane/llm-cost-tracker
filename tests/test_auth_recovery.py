@@ -68,23 +68,20 @@ def test_auth_fails_closed_when_no_keys_configured(monkeypatch):
     assert c.get("/reservations/stale").status_code == 503
 
 
-def test_auth_disabled_only_with_explicit_dev_flag(monkeypatch):
+def test_former_dev_bypass_env_is_ignored_no_access(monkeypatch):
+    # v0.4.3 removed the bypass: setting the old env var grants nothing.
     monkeypatch.delenv("LLM_COST_TRACKER_API_KEY", raising=False)
     monkeypatch.delenv("LLM_COST_TRACKER_ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_COST_TRACKER_PRINCIPALS_JSON", raising=False)
     monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED", "true")
     main.tracker = fresh()
     c = TestClient(main.app)
-    assert c.get("/models").status_code == 200  # explicit local dev mode
-
-
-def test_configured_keys_win_over_disabled_flag(monkeypatch):
-    monkeypatch.setenv("LLM_COST_TRACKER_API_KEY", "user-key-test")
-    monkeypatch.setenv("LLM_COST_TRACKER_ADMIN_API_KEY", "admin-key-test")
-    monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED", "true")
-    main.tracker = fresh()
-    c = TestClient(main.app)
-    assert c.get("/models").status_code == 401
-    assert c.get("/models", headers=USER).status_code == 200
+    assert c.get("/health").status_code == 200
+    assert c.get("/ready").status_code == 503
+    assert c.get("/models").status_code == 503
+    assert c.post("/pricing", json={
+        "provider": "groq", "model": "llama-3.1-8b-instant",
+        "input_per_1m": "1", "output_per_1m": "1"}).status_code == 503
 
 
 def test_docker_compose_requires_secrets_and_wires_auth():
@@ -95,6 +92,9 @@ def test_docker_compose_requires_secrets_and_wires_auth():
     assert "${POSTGRES_PASSWORD:?" in compose
     assert "POSTGRES_PASSWORD: costtracker" not in compose
     assert "costtracker:costtracker@" not in compose
+    assert "AUTH_DISABLED" not in compose  # bypass removed v0.4.3
+    assert '"127.0.0.1:8000:8000"' in compose  # loopback only
+    assert '"8000:8000"' not in compose
 
 
 def _age(tracker, reservation_id, seconds):
@@ -216,3 +216,16 @@ def test_sweep_pagination_no_starvation_and_atomic_batch():
         t.flag_stale_reservations(3600, batch_size=0)
     with pytest.raises(ValueError):
         t.list_stale_reservations(float("inf"))
+
+
+def test_old_bypass_env_does_not_weaken_configured_auth(monkeypatch):
+    monkeypatch.setenv("LLM_COST_TRACKER_API_KEY", "user-key-test")
+    monkeypatch.setenv("LLM_COST_TRACKER_ADMIN_API_KEY", "admin-key-test")
+    monkeypatch.delenv("LLM_COST_TRACKER_PRINCIPALS_JSON", raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED", "true")
+    main.tracker = fresh()
+    c = TestClient(main.app)
+    assert c.get("/models").status_code == 401
+    assert c.get("/models", headers=USER).status_code == 200
+    assert c.get("/ready").json() == {"status": "ready",
+                                       "auth_mode": "configured"}

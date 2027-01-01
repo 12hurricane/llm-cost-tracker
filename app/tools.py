@@ -1,4 +1,9 @@
-"""Shared tool functions used by both the MCP server and tests (R5)."""
+"""Shared tool functions used by both the MCP server and tests (R5).
+
+Trusted local process only: no tenant authorization is enforced here;
+REST API authentication does not protect these functions. Do not expose
+them over a network without equivalent authorization.
+"""
 from .service import CostTracker
 
 _tracker = None

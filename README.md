@@ -152,8 +152,7 @@ Accounting-correctness fixes from technical review:
   other endpoints accept either; `/health` is open. Constant-time key
   comparison; keys come from the environment, never stored. With neither
   variable set auth **fails closed** (503 on protected endpoints);
-  unauthenticated local development requires the explicit opt-in
-  `LLM_COST_TRACKER_AUTH_DISABLED=true` (configured keys win over it).
+  (An unauthenticated local-dev opt-in existed then; removed in v0.4.3.)
   `docker-compose.yml` requires `POSTGRES_PASSWORD` and both API keys
   from the environment — no default secrets are shipped.
 - **Stale reservation recovery**: `GET /reservations/stale` (admin) lists
@@ -170,9 +169,8 @@ Accounting-correctness fixes from technical review:
 ## v0.3.1 — fail-closed auth + recovery pagination
 
 - **Fail-closed auth**: missing API keys no longer disable auth.
-  Protected endpoints return 503 until keys are configured, unless
-  `LLM_COST_TRACKER_AUTH_DISABLED=true` is set explicitly for local
-  development (configured keys always win over the flag).
+  Protected endpoints return 503 until keys are configured.
+  (The explicit local-dev opt-in of that version was removed in v0.4.3.)
 - **Docker secrets**: compose requires `POSTGRES_PASSWORD`,
   `LLM_COST_TRACKER_API_KEY` and `LLM_COST_TRACKER_ADMIN_API_KEY`
   from the environment (`.env`, never committed); no hardcoded
@@ -232,8 +230,7 @@ Principal config is strictly validated: role must be exactly `user` or
 treated as admin), ids and key hashes must be unique, `key_sha256` must
 be 64 hex chars, and `projects` must be a list of unique non-empty
 strings. Invalid configuration returns 503 on protected endpoints.
-Admin endpoints require an explicit `admin` principal (the explicit
-local-dev disabled mode aside).
+Admin endpoints require an explicit `admin` principal.
 
 ## v0.4.2 — wildcard/dev-bypass/readiness hardening
 
@@ -241,12 +238,35 @@ local-dev disabled mode aside).
   (fail closed, 503) — global project access is admin-role only, never a
   wildcard membership. The legacy user key likewise rejects
   `LLM_COST_TRACKER_USER_PROJECTS=*`. Admin principals keep global access.
-- Admin endpoints require exactly `role == "admin"`. The explicit
-  local-dev bypass (`LLM_COST_TRACKER_AUTH_DISABLED=true`, no keys) can
-  use user endpoints locally but gets **403** on pricing, budget
-  creation and reservation recovery — it is never an admin.
+- Admin endpoints require exactly `role == "admin"`; the then-existing
+  local-dev bypass could never pass admin authorization (and was
+  removed entirely in v0.4.3).
 - Auth configuration is validated at startup (lifespan) and via
   `GET /ready` (200 `{"status":"ready","auth_mode":...}` or 503);
   `GET /health` remains liveness-only. Invalid/unconfigured auth is
   therefore visible to orchestrators instead of reporting healthy.
   Principal parsing is cached by config text.
+
+## v0.4.3 — deployment security hardening (dev bypass removed)
+
+- **No unauthenticated development bypass.** `LLM_COST_TRACKER_AUTH_DISABLED`
+  and the `disabled` principal are removed; setting the old variable
+  grants nothing. Missing credentials fail closed (503 on protected
+  endpoints, `/ready` 503; `/health` is liveness only). Local
+  development uses an ordinary user API key with explicit project
+  membership (`LLM_COST_TRACKER_USER_PROJECTS`), and admin access
+  requires a valid explicitly configured admin credential.
+- **Docker**: compose requires both API keys + `POSTGRES_PASSWORD` from
+  the environment (no hardcoded secrets, no bypass default) and binds
+  the API to `127.0.0.1:8000` only. Loopback binding does not protect a
+  deployment behind a reverse proxy or different network config —
+  authentication is the boundary there. Authenticated check:
+  `curl -H "X-API-Key: $LLM_COST_TRACKER_API_KEY" localhost:8000/models`.
+- **PostgreSQL authorization tests** (`-m postgres`): Alice cannot
+  read/write Bob's project usage, spending, user spending or budgets,
+  nor check unauthorized budgets; admin, missing/invalid-key and
+  wildcard-config cases verified against PostgreSQL, under the same
+  destructive-test safety guard.
+- **MCP**: local stdio only, trusted-local-process functionality with
+  no tenant authorization; REST auth does not protect it. Never expose
+  it over a network without equivalent authorization.

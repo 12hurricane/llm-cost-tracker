@@ -10,32 +10,36 @@ def fresh():
 
 
 def test_api_flow(monkeypatch):
-    # explicit local-dev opt-in; auth fails closed without keys/flag
-    monkeypatch.delenv('LLM_COST_TRACKER_API_KEY', raising=False)
-    monkeypatch.delenv('LLM_COST_TRACKER_ADMIN_API_KEY', raising=False)
+    # v0.4.3: no dev bypass — local dev uses an ordinary user key
+    # scoped to explicit projects, plus a separate admin key.
     monkeypatch.delenv('LLM_COST_TRACKER_PRINCIPALS_JSON', raising=False)
-    monkeypatch.setenv('LLM_COST_TRACKER_AUTH_DISABLED', 'true')
+    monkeypatch.setenv('LLM_COST_TRACKER_API_KEY', 'dev-user-key')
+    monkeypatch.setenv('LLM_COST_TRACKER_ADMIN_API_KEY', 'dev-admin-key')
+    monkeypatch.setenv('LLM_COST_TRACKER_USER_PROJECTS', 'demo')
+    monkeypatch.delenv('LLM_COST_TRACKER_USER_ID', raising=False)
     main.tracker = fresh()
     c = TestClient(main.app)
+    user = {"X-API-Key": "dev-user-key"}; admin = {"X-API-Key": "dev-admin-key"}
     assert c.get("/health").json()["status"] == "ok"
-    assert len(c.get("/models").json()) == 4
-    est = c.post("/estimate", json={"provider": "openai", "model": "gpt-4o-mini",
+    assert c.get("/models").status_code == 401  # unauthenticated: no bypass
+    assert len(c.get("/models", headers=user).json()) == 4
+    est = c.post("/estimate", headers=user, json={"provider": "openai", "model": "gpt-4o-mini",
                                     "input_tokens": 1000, "expected_output_tokens": 500}).json()
     assert est["estimated_cost_usd"] == "0.00045000"
-    log = c.post("/usage", json={"provider": "openai", "model": "gpt-4o-mini",
+    log = c.post("/usage", headers=user, json={"provider": "openai", "model": "gpt-4o-mini",
                                  "input_tokens": 1000, "output_tokens": 500,
                                  "project_id": "demo"}).json()
     assert log["pricing_version"] == 1
-    assert c.get("/spending/project/demo").json()["requests"] == 1
-    # v0.4.2: dev bypass is not admin — budget creation via API is 403;
-    # seed the budget through the service layer for this flow test.
-    assert c.post("/budgets", json={"scope": "project", "scope_id": "demo",
+    assert c.get("/spending/project/demo", headers=user).json()["requests"] == 1
+    # budget creation is admin-only: user 403, admin 201.
+    assert c.post("/budgets", headers=user, json={"scope": "project", "scope_id": "demo",
                                     "limit_usd": "0.001", "hard_limit": True}).status_code == 403
-    main.tracker.set_budget("project", "demo", "0.001", hard_limit=True)
-    check = c.get("/budgets/check", params={"project_id": "demo",
+    assert c.post("/budgets", headers=admin, json={"scope": "project", "scope_id": "demo",
+                                    "limit_usd": "0.001", "hard_limit": True}).status_code == 201
+    check = c.get("/budgets/check", headers=user, params={"project_id": "demo",
                                             "estimated_cost_usd": "0.01"}).json()
     assert check["allowed"] is False
-    assert c.post("/estimate", json={"provider": "x", "model": "y"}).status_code == 404
+    assert c.post("/estimate", headers=user, json={"provider": "x", "model": "y"}).status_code == 404
 
 
 def test_mcp_tools_query_spending():

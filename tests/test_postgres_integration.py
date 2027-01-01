@@ -13,6 +13,8 @@ Without TEST_DATABASE_URL they skip, UNLESS POSTGRES_TESTS_REQUIRED=1
 The target database is wiped (all tables dropped) per test — never
 point this at production data.
 """
+import hashlib
+import json
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -223,3 +225,78 @@ def test_pg_migration_from_legacy_global_idempotency(pg):
     # Re-running init/migration is safe (idempotent).
     pg()
     assert pg().spending("project", "p")["requests"] == 1
+
+
+def test_pg_tenant_authorization(pg, monkeypatch):
+    """Tenant auth enforced against PostgreSQL-backed data (v0.4.3):
+    Alice (p1) cannot touch Bob's project/user data; admin can;
+    missing/invalid keys rejected; wildcard user config fails closed."""
+    from fastapi.testclient import TestClient
+    import app.main as main
+
+    def h(k):
+        return hashlib.sha256(k.encode()).hexdigest()
+
+    def set_principals(entries):
+        monkeypatch.delenv("LLM_COST_TRACKER_API_KEY", raising=False)
+        monkeypatch.delenv("LLM_COST_TRACKER_ADMIN_API_KEY", raising=False)
+        monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON",
+                           json.dumps(entries))
+
+    set_principals([
+        {"id": "alice", "role": "user", "projects": ["p1"],
+         "key_sha256": h("alice-key")},
+        {"id": "bob", "role": "user", "projects": ["p2"],
+         "key_sha256": h("bob-key")},
+        {"id": "ops", "role": "admin", "projects": ["*"],
+         "key_sha256": h("ops-key")}])
+    main.tracker = pg()  # PostgreSQL-backed tracker behind the REST API
+    c = TestClient(main.app)
+    alice = {"X-API-Key": "alice-key"}
+    bob = {"X-API-Key": "bob-key"}
+    admin = {"X-API-Key": "ops-key"}
+    usage = lambda pid, uid: {"provider": "groq",
+                              "model": "llama-3.1-8b-instant",
+                              "input_tokens": 10, "output_tokens": 5,
+                              "project_id": pid, "user_id": uid}
+    # Seed Bob's data + budgets (admin creates budgets).
+    assert c.post("/usage", json=usage("p2", "bob"),
+                  headers=bob).status_code == 201
+    for scope, sid in (("project", "p2"), ("user", "bob")):
+        assert c.post("/budgets", headers=admin, json={
+            "scope": scope, "scope_id": sid,
+            "limit_usd": "1"}).status_code == 201
+    # Alice cannot read/write Bob's project or user data.
+    assert c.post("/usage", json=usage("p2", "alice"),
+                  headers=alice).status_code == 403
+    assert c.post("/usage", json=usage("p1", "bob"),
+                  headers=alice).status_code == 403
+    assert c.get("/usage", params={"project_id": "p2"},
+                 headers=alice).status_code == 403
+    assert [r["project_id"] for r in
+            c.get("/usage", headers=alice).json()] == []
+    assert c.get("/spending/project/p2", headers=alice).status_code == 403
+    assert c.get("/spending/user/bob", headers=alice).status_code == 403
+    assert c.get("/budgets", headers=alice).json() == []
+    assert c.get("/budgets/check", headers=alice, params={
+        "project_id": "p2", "user_id": "alice"}).status_code == 403
+    assert c.get("/budgets/check", headers=alice, params={
+        "project_id": "p1", "user_id": "bob"}).status_code == 403
+    # Alice's own access works; admin retains global/admin access.
+    assert c.post("/usage", json=usage("p1", "alice"),
+                  headers=alice).status_code == 201
+    assert c.get("/spending/project/p2", headers=admin).status_code == 200
+    assert len(c.get("/budgets", headers=admin).json()) == 2
+    assert c.get("/reservations/stale", headers=admin).status_code == 200
+    assert c.get("/reservations/stale", headers=alice).status_code == 403
+    # Missing / invalid keys rejected; no bypass.
+    assert c.get("/models").status_code == 401
+    assert c.get("/models",
+                 headers={"X-API-Key": "wrong"}).status_code == 401
+    monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED", "true")
+    assert c.get("/models").status_code == 401  # old bypass env: ignored
+    # Wildcard user configuration fails closed for everyone.
+    set_principals([{"id": "alice", "role": "user", "projects": ["*"],
+                     "key_sha256": h("alice-key")}])
+    assert c.get("/models", headers=alice).status_code == 503
+    assert c.get("/ready").status_code == 503

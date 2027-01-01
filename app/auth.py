@@ -18,16 +18,16 @@ from functools import lru_cache
 @dataclass(frozen=True)
 class Principal:
     id: str
-    role: str  # user | admin | disabled (explicit local dev only) | unconfigured
+    role: str  # user | admin | unconfigured (no credentials configured)
     projects: tuple = ()
     def can_project(self, project_id):
-        # Global access is a property of the admin role (or the explicit
-        # local-dev bypass), never of a "*" entry in a user principal's
-        # project list — wildcard membership for users is rejected at
-        # config load, and ignored here as defence in depth.
-        return self.role in ("admin", "disabled") or project_id in self.projects
+        # Global access is a property of the admin role only, never of
+        # a "*" entry in a user principal's project list — wildcard
+        # membership for users is rejected at config load, and ignored
+        # here as defence in depth. There is no unauthenticated bypass.
+        return self.role == "admin" or project_id in self.projects
     def can_user(self, user_id):
-        return self.role in ("admin", "disabled") or user_id == self.id
+        return self.role == "admin" or user_id == self.id
 
 def _hash(key): return hashlib.sha256(key.encode()).hexdigest()
 
@@ -83,9 +83,6 @@ def configured():
                 or os.getenv("LLM_COST_TRACKER_API_KEY")
                 or os.getenv("LLM_COST_TRACKER_ADMIN_API_KEY"))
 
-def auth_disabled():
-    return os.getenv("LLM_COST_TRACKER_AUTH_DISABLED", "").strip().lower() in ("1", "true", "yes")
-
 def _legacy_user_projects():
     projects = tuple(p.strip() for p in os.getenv(
         "LLM_COST_TRACKER_USER_PROJECTS", "default").split(",") if p.strip())
@@ -101,18 +98,17 @@ def validate_auth_config():
     invalid config is detected before protected traffic is served.
     Error messages never contain keys or hashes."""
     if not configured():
-        if auth_disabled():
-            return "development-disabled"
         raise AuthConfigError(
             "API auth is not configured: set principals/API keys "
-            "(or, local dev only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
+            "(local development uses an ordinary user API key with "
+            "explicit project membership; there is no auth bypass)")
     _principals()            # strict principal validation (cached)
     _legacy_user_projects()  # legacy user key must not be wildcard-scoped
     return "configured"
 
 def principal_for_key(key):
     if not configured():
-        return Principal("dev", "disabled", ("*",)) if auth_disabled() else Principal("", "unconfigured")
+        return Principal("", "unconfigured")
     principals = _principals()  # validate config even for missing key / legacy keys: fail closed
     _legacy_user_projects()
     if not key:

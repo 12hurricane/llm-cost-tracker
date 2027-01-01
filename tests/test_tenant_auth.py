@@ -125,20 +125,24 @@ def test_admin_wildcard_global_access_still_works(monkeypatch):
     assert c.post("/usage",json=usage("any-project","anyone"),headers=ADMIN).status_code==201
     assert c.get("/ready").json()=={"status":"ready","auth_mode":"configured"}
 
-def test_dev_bypass_never_admin(monkeypatch):
+def test_dev_bypass_removed_no_unauthenticated_access(monkeypatch):
+    # v0.4.3: the bypass is gone entirely. Even with the old env var
+    # set, unauthenticated callers get 503 (unconfigured) everywhere,
+    # user and admin routes alike — never 200, never admin.
     for v in ("LLM_COST_TRACKER_API_KEY","LLM_COST_TRACKER_ADMIN_API_KEY","LLM_COST_TRACKER_PRINCIPALS_JSON"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED","true")
     main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
     c=TestClient(main.app)
-    assert c.get("/models").status_code==200  # local dev user access
-    assert c.get("/ready").json()["auth_mode"]=="development-disabled"
-    # Every require_admin route: 403, never success, no key needed to try.
-    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"}).status_code==403
-    assert c.post("/budgets",json={"scope":"project","scope_id":"p1","limit_usd":"1"}).status_code==403
-    assert c.get("/reservations/stale").status_code==403
-    assert c.post("/reservations/recovery/sweep").status_code==403
-    assert c.post("/reservations/1/reconcile",json={"action":"mark_reconciliation_required"}).status_code==403
+    assert c.get("/health").status_code==200
+    assert c.get("/ready").status_code==503
+    assert c.get("/models").status_code==503
+    assert c.get("/usage").status_code==503
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"}).status_code==503
+    assert c.post("/budgets",json={"scope":"project","scope_id":"p1","limit_usd":"1"}).status_code==503
+    assert c.get("/reservations/stale").status_code==503
+    assert c.post("/reservations/recovery/sweep").status_code==503
+    assert c.post("/reservations/1/reconcile",json={"action":"mark_reconciliation_required"}).status_code==503
 
 def test_readiness_invalid_and_unconfigured(monkeypatch):
     # Invalid role / duplicate id / duplicate hash: health ok, ready 503.
