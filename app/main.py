@@ -38,7 +38,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.8.0", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.8.1", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -350,8 +350,11 @@ def list_api_key_audit_events(tenant_id: str | None = None,
                               limit: int = 100):
     """Admin only. Append-only key audit trail (v0.8), newest first;
     never contains secrets or hashes."""
-    return _apikeys.list_audit_events(tracker.session_factory, tenant_id,
-                                      key_id, event_type, limit)
+    try:
+        return _apikeys.list_audit_events(tracker.session_factory, tenant_id,
+                                          key_id, event_type, limit)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 @app.post("/api-keys/{key_id}/revoke")
 def revoke_api_key(key_id: str, principal=Depends(require_admin)):

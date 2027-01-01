@@ -68,13 +68,38 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
             raise ValueError("expires_at must be in the future")
     return tenant_id, principal_id, projects, expires_at
 
+_AUDIT_EVENT_TYPES = ("created", "revoked", "rotated",
+                      "auth_succeeded", "auth_failed")
+_FORBIDDEN_DETAIL_KEYS = ("secret", "hash", "token", "password",
+                          "api_key", "credential")
+
+def _check_detail(detail):
+    """v0.8.1: detail is safe metadata only. Reject secret-shaped
+    keys at any depth so a future caller cannot leak a credential
+    into the append-only trail by accident."""
+    if isinstance(detail, dict):
+        for k, v in detail.items():
+            if any(f in str(k).lower() for f in _FORBIDDEN_DETAIL_KEYS):
+                raise ValueError(f"audit detail must not contain {k!r}")
+            _check_detail(v)
+    elif isinstance(detail, (list, tuple)):
+        for v in detail:
+            _check_detail(v)
+
 def _audit(s, event_type, row, actor_id, detail=None):
     """Append one audit event in the caller's transaction (v0.8).
     Detail is safe metadata only — never the secret or its hash."""
+    if event_type not in _AUDIT_EVENT_TYPES:
+        raise ValueError(f"unknown audit event_type {event_type!r}")
+    if row.role not in ("user", "admin"):
+        raise ValueError("audit row role must be 'user' or 'admin'")
+    actor = actor_id.strip() if isinstance(actor_id, str) else ""
+    _check_detail(detail or {})
     s.add(ApiKeyAuditEvent(
-        event_type=event_type, key_id=row.key_id, tenant_id=row.tenant_id,
-        principal_id=row.principal_id, role=row.role,
-        actor_id=(actor_id or "admin"), detail=json.dumps(detail or {})))
+        event_type=event_type, key_id=row.key_id.strip(),
+        tenant_id=row.tenant_id.strip(),
+        principal_id=row.principal_id.strip(), role=row.role,
+        actor_id=actor or "admin", detail=json.dumps(detail or {})))
 
 
 def _meta(row):
@@ -262,6 +287,9 @@ def _retry_locked(fn):
 def list_audit_events(sessions, tenant_id=None, key_id=None,
                       event_type=None, limit=100):
     """Newest first, metadata only (detail never holds secrets)."""
+    if event_type and event_type.strip() \
+            and event_type.strip() not in _AUDIT_EVENT_TYPES:
+        raise ValueError(f"unknown audit event_type {event_type!r}")
     limit = max(1, min(int(limit or 100), 500))
     with sessions() as s:
         q = select(ApiKeyAuditEvent).order_by(ApiKeyAuditEvent.id.desc())

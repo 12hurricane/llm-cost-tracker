@@ -753,6 +753,8 @@ def test_pg_composite_tenant_fks_and_api_key_audit(pg):
     settled = t.settle_reservation(r["id"], "groq",
                                    "llama-3.1-8b-instant", 100, 10)
     assert settled["tenant_id"] == "acme"
+    r_fresh = t.reserve_budget("production", "alice", "0.01",
+                               tenant_id="acme")  # unsettled: UNIQUE(reservation_id) must not mask the FK
     with t.session_factory() as s:
         names = {row[0] for row in s.execute(text(
             "SELECT conname FROM pg_constraint WHERE contype='f'")).fetchall()}
@@ -761,23 +763,52 @@ def test_pg_composite_tenant_fks_and_api_key_audit(pg):
                 "fk_budget_reservations_tenant_usage"} <= names
         acme_budget = s.execute(text(
             "SELECT id FROM budgets WHERE tenant_id='acme'")).scalar()
-        for sql, params in (
-            ("INSERT INTO alerts (tenant_id,budget_id,period_start,"
+        # v0.8.1: complete columns (cached_input_tokens omitted in
+        # v0.8 failed NOT NULL, proving nothing) and assert the
+        # named composite FK itself rejected each cross-tenant row.
+        for constraint, sql, params in (
+            ("fk_alerts_tenant_budget",
+             "INSERT INTO alerts (tenant_id,budget_id,period_start,"
              "threshold_pct,spent_usd,created_at) VALUES "
              "('globex',:b,'2027-01-01',50,0.5,now())", {"b": acme_budget}),
-            ("INSERT INTO usage_logs (provider,model,tenant_id,project_id,"
-             "user_id,input_tokens,output_tokens,actual_cost,"
-             "pricing_version,reservation_id,created_at) VALUES "
-             "('g','m','globex','production','alice',1,1,0.001,1,:r,now())",
-             {"r": r["id"]}),
-            ("INSERT INTO budget_reservations (tenant_id,project_id,user_id,"
+            ("fk_usage_logs_tenant_reservation",
+             "INSERT INTO usage_logs (provider,model,tenant_id,project_id,"
+             "user_id,input_tokens,output_tokens,cached_input_tokens,"
+             "actual_cost,pricing_version,reservation_id,created_at) VALUES "
+             "('g','m','globex','production','alice',1,1,0,0.001,1,:r,now())",
+             {"r": r_fresh["id"]}),
+            ("fk_budget_reservations_tenant_usage",
+             "INSERT INTO budget_reservations (tenant_id,project_id,user_id,"
              "amount_usd,status,usage_log_id,created_at) VALUES "
              "('globex','production','alice',0.01,'settled',:u,now())",
              {"u": settled["id"]}),
         ):
-            with pytest.raises(IntegrityError):
+            with pytest.raises(IntegrityError) as exc:
                 with s.begin_nested():
                     s.execute(text(sql), params)
+            assert exc.value.orig.diag.constraint_name == constraint
+        # Positive controls: same rows under acme succeed.
+        r2 = t.reserve_budget("production", "alice", "0.01",
+                              tenant_id="acme")
+        with t.session_factory() as s2:
+            s2.execute(text(
+                "INSERT INTO alerts (tenant_id,budget_id,period_start,"
+                "threshold_pct,spent_usd,created_at) VALUES "
+                "('acme',:b,'2027-01-01',50,0.5,now())"),
+                {"b": acme_budget})
+            s2.execute(text(
+                "INSERT INTO usage_logs (provider,model,tenant_id,"
+                "project_id,user_id,input_tokens,output_tokens,"
+                "cached_input_tokens,actual_cost,pricing_version,"
+                "reservation_id,created_at) VALUES "
+                "('g','m','acme','production','alice',1,1,0,0.001,1,:r,now())"),
+                {"r": r2["id"]})
+            s2.execute(text(
+                "INSERT INTO budget_reservations (tenant_id,project_id,"
+                "user_id,amount_usd,status,usage_log_id,created_at) VALUES "
+                "('acme','production','alice',0.01,'settled',:u,now())"),
+                {"u": settled["id"]})
+            s2.commit()
     k = apikeys.create_api_key(t.session_factory, tenant_id="acme",
                                principal_id="alice", role="user",
                                projects=["production"], created_by="ops")

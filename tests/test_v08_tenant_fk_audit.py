@@ -34,11 +34,18 @@ def test_composite_fks_reject_cross_tenant_direct_sql():
     settled = t.settle_reservation(r["id"], "groq", "llama-3.1-8b-instant",
                                    100, 10)
     assert settled["tenant_id"] == "acme"  # normal flow still works
+    # Fresh unsettled reservation for the FK probe: the settled one's
+    # id already sits in usage_logs, so UNIQUE(reservation_id) would
+    # fire before the FK and prove nothing (v0.8.1).
+    r_fresh = t.reserve_budget("production", "alice", "0.01",
+                               tenant_id="acme")
     with t.session_factory() as s:
         acme_budget = s.execute(text(
             "SELECT id FROM budgets WHERE tenant_id='acme'")).scalar()
         # alert: globex tenant pointing at acme's budget -> rejected
-        with pytest.raises(Exception):
+        # v0.8.1: assert the FOREIGN KEY itself rejected it (a NOT
+        # NULL/UNIQUE failure would prove nothing about tenant FKs).
+        with pytest.raises(Exception, match="FOREIGN KEY constraint failed"):
             with s.begin_nested():
                 s.execute(text(
                     "INSERT INTO alerts (tenant_id,budget_id,period_start,"
@@ -50,23 +57,42 @@ def test_composite_fks_reject_cross_tenant_direct_sql():
             "threshold_pct,spent_usd,created_at) VALUES "
             "('acme',:b,'2027-01-01',50,0.5,'2027-01-01')"),
             {"b": acme_budget})
-        # usage log: globex tenant referencing acme's reservation
-        with pytest.raises(Exception):
+        # usage log: globex tenant referencing acme's reservation.
+        # cached_input_tokens included: omitting it failed NOT NULL
+        # in v0.8, so that test never proved the FK (v0.8.1 fix).
+        with pytest.raises(Exception, match="FOREIGN KEY constraint failed"):
             with s.begin_nested():
                 s.execute(text(
                     "INSERT INTO usage_logs (provider,model,tenant_id,"
                     "project_id,user_id,input_tokens,output_tokens,"
-                    "actual_cost,pricing_version,reservation_id,created_at) VALUES "
-                    "('g','m','globex','production','alice',1,1,0.001,1,:r,'2027-01-01')"),
-                    {"r": r["id"]})
+                    "cached_input_tokens,actual_cost,pricing_version,"
+                    "reservation_id,created_at) VALUES "
+                    "('g','m','globex','production','alice',1,1,0,0.001,1,:r,'2027-01-01')"),
+                    {"r": r_fresh["id"]})
         # reservation: globex tenant referencing acme's usage log
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="FOREIGN KEY constraint failed"):
             with s.begin_nested():
                 s.execute(text(
                     "INSERT INTO budget_reservations (tenant_id,project_id,"
                     "user_id,amount_usd,status,usage_log_id,created_at) VALUES "
                     "('globex','production','alice',0.01,'settled',:u,'2027-01-01')"),
                     {"u": settled["id"]})
+        # Positive controls: identical rows under the SAME tenant
+        # succeed, so only the tenant mismatch was rejected above.
+        r2 = t.reserve_budget("production", "alice", "0.01",
+                              tenant_id="acme")
+        s.execute(text(
+            "INSERT INTO usage_logs (provider,model,tenant_id,"
+            "project_id,user_id,input_tokens,output_tokens,"
+            "cached_input_tokens,actual_cost,pricing_version,"
+            "reservation_id,created_at) VALUES "
+            "('g','m','acme','production','alice',1,1,0,0.001,1,:r,'2027-01-01')"),
+            {"r": r2["id"]})
+        s.execute(text(
+            "INSERT INTO budget_reservations (tenant_id,project_id,"
+            "user_id,amount_usd,status,usage_log_id,created_at) VALUES "
+            "('acme','production','alice',0.01,'settled',:u,'2027-01-01')"),
+            {"u": settled["id"]})
         s.commit()
         for tbl in ("alerts", "usage_logs", "budget_reservations"):
             fks = s.execute(text(f"PRAGMA foreign_key_list({tbl})")).fetchall()
@@ -101,7 +127,8 @@ def test_predecessor_gains_composite_fk_and_rerun_idempotent(tmp_path):
     assert [(f[2], f[3], f[4], f[6]) for f in fks] == [
         ("budgets", "tenant_id", "tenant_id", "CASCADE"),
         ("budgets", "budget_id", "id", "CASCADE")]
-    with pytest.raises(sqlite3.IntegrityError):  # cross-tenant alert
+    with pytest.raises(sqlite3.IntegrityError,
+                       match="FOREIGN KEY constraint failed"):
         con.execute("INSERT INTO alerts (tenant_id,budget_id,period_start,"
                     "threshold_pct,spent_usd) VALUES ('globex',1,'2027-02-01',50,0.5)")
     con.rollback(); con.close()

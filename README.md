@@ -596,3 +596,24 @@ implementation, then regression tests.
   rate limiting, MCP is single-principal local stdio only, and the
   audit trail is append-only by application convention (a database
   operator can still alter it; no hash-chaining).
+
+## v0.8.1 — FK rejection proof + audit hardening
+
+- **The v0.8 FK tests did not prove FK rejection for usage logs:**
+  the cross-tenant insert omitted `cached_input_tokens` (NOT NULL
+  failure) and referenced a settled reservation (UNIQUE
+  `reservation_id` failure) — either error fired before the FK.
+  Probes now use complete rows and a fresh unsettled reservation,
+  assert the FK specifically (SQLite `FOREIGN KEY constraint
+  failed`; PostgreSQL `diag.constraint_name` equals the composite
+  constraint), and include same-tenant positive controls for all
+  three relationships.
+- **Audit hardening:** `_audit` validates event type/role, strips
+  actor/ids, and rejects secret-shaped detail keys (`secret`,
+  `hash`, `token`, `password`, `api_key`, `credential`) at any
+  depth; unknown `event_type` audit filter is HTTP 400.
+- **Audit identity CHECKs** (`role IN ('user','admin')`, non-empty
+  key/tenant/principal/actor) on fresh DBs from the model and on
+  upgraded DBs by migration (PostgreSQL `ADD CONSTRAINT`, SQLite
+  rebuild); violating pre-existing rows fail migration closed
+  with counts and rollback, never silently rewritten.

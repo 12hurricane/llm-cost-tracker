@@ -196,6 +196,14 @@ class ApiKeyAuditEvent(Base):
             "event_type IN ('created','revoked','rotated',"
             "'auth_succeeded','auth_failed')",
             name="ck_api_key_audit_event_type"),
+        # v0.8.1: audit rows must carry a real identity (defence in
+        # depth behind app/apikeys._audit validation).
+        CheckConstraint("role IN ('user','admin')",
+                        name="ck_api_key_audit_role"),
+        CheckConstraint("length(key_id) > 0 AND length(tenant_id) > 0 "
+                        "AND length(principal_id) > 0 "
+                        "AND length(actor_id) > 0",
+                        name="ck_api_key_audit_identity"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     event_type: Mapped[str] = mapped_column(String(30), index=True)
@@ -640,6 +648,63 @@ def _ensure_composite_tenant_fks(engine, conn, insp):
             conn.execute(text(clause))
 
 
+_AUDIT_CHECKS = (
+    ("ck_api_key_audit_role", "role IN ('user','admin')"),
+    ("ck_api_key_audit_identity",
+     "length(key_id) > 0 AND length(tenant_id) > 0 "
+     "AND length(principal_id) > 0 AND length(actor_id) > 0"),
+)
+
+def _ensure_audit_checks(engine, conn, insp):
+    """v0.8.1: add audit identity CHECKs to upgraded DBs (fresh DBs
+    have them from the model). Violating pre-existing rows fail the
+    migration closed with counts, like composite FKs — audit rows
+    are never silently rewritten or deleted."""
+    if not insp.has_table("api_key_audit_events"):
+        return
+    if engine.dialect.name == "sqlite":
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='api_key_audit_events'")).fetchone()
+        missing = [(n, c) for n, c in _AUDIT_CHECKS
+                   if row and n not in (row[0] or "")]
+    else:
+        existing = {r[0] for r in conn.execute(text(
+            "SELECT conname FROM pg_constraint WHERE contype='c' "
+            "AND conrelid='api_key_audit_events'::regclass")).fetchall()}
+        missing = [(n, c) for n, c in _AUDIT_CHECKS if n not in existing]
+    if not missing:
+        return
+    violations = []
+    for name, clause in missing:
+        count = conn.execute(text(
+            f"SELECT COUNT(*) FROM api_key_audit_events "
+            f"WHERE NOT ({clause})")).scalar()
+        if count:
+            violations.append(f"{name}: {count} violating audit row(s)")
+    if violations:
+        raise RuntimeError(
+            "cannot add audit identity checks; fix these rows and "
+            "restart (migration rolled back, nothing changed): "
+            + "; ".join(violations))
+    if engine.dialect.name == "sqlite":
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='api_key_audit_events'")).fetchone()
+        segments = tuple(f'CONSTRAINT "{n}" CHECK ({c})'
+                         for n, c in missing)
+        _sqlite_rebuild_table(
+            conn, "api_key_audit_events",
+            _sqlite_transform_table_sql(row[0], "api_key_audit_events",
+                                        lambda seg: seg,
+                                        extra_segments=segments))
+    else:
+        for name, clause in missing:
+            conn.execute(text(
+                f'ALTER TABLE api_key_audit_events '
+                f'ADD CONSTRAINT "{name}" CHECK ({clause})'))
+
+
 def _migrate_txn(engine, conn, insp):
     """Migration body; caller owns the transaction (and, for SQLite,
     the foreign_keys pragma dance around it)."""
@@ -710,6 +775,7 @@ def _migrate_txn(engine, conn, insp):
     # v0.8: composite tenant FKs (database-enforced tenant boundary
     # for alerts/usage/reservations relationships).
     _ensure_composite_tenant_fks(engine, conn, insp)
+    _ensure_audit_checks(engine, conn, insp)
 
 
 def _migrate(engine):
