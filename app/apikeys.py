@@ -15,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 import time
 
 from .auth import Principal
-from .store import ApiKey
+from .store import ApiKey, ApiKeyAuditEvent
 
 PREFIX = "lct_"
 
@@ -68,6 +68,15 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
             raise ValueError("expires_at must be in the future")
     return tenant_id, principal_id, projects, expires_at
 
+def _audit(s, event_type, row, actor_id, detail=None):
+    """Append one audit event in the caller's transaction (v0.8).
+    Detail is safe metadata only — never the secret or its hash."""
+    s.add(ApiKeyAuditEvent(
+        event_type=event_type, key_id=row.key_id, tenant_id=row.tenant_id,
+        principal_id=row.principal_id, role=row.role,
+        actor_id=(actor_id or "admin"), detail=json.dumps(detail or {})))
+
+
 def _meta(row):
     return {"key_id": row.key_id, "tenant_id": row.tenant_id,
             "principal_id": row.principal_id, "role": row.role,
@@ -96,7 +105,9 @@ def create_api_key(sessions, tenant_id, principal_id, role="user",
     row, plaintext = _new_row(tenant_id, principal_id, role, projects,
                               expires_at, created_by)
     with sessions() as s:
-        s.add(row); s.commit(); s.refresh(row)
+        s.add(row)
+        _audit(s, "created", row, created_by)
+        s.commit(); s.refresh(row)
         out = _meta(row)
     out["api_key"] = plaintext  # shown exactly once, never stored
     return out
@@ -108,15 +119,18 @@ def list_api_keys(sessions, tenant_id=None):
             q = q.where(ApiKey.tenant_id == tenant_id.strip())
         return [_meta(r) for r in s.scalars(q)]
 
-def _revoke_once(sessions, key_id):
-    """Idempotent: revoking an already-revoked key returns its metadata."""
+def _revoke_once(sessions, key_id, actor_id="admin"):
+    """Idempotent: revoking an already-revoked key returns its metadata
+    (and records no second audit event — only the transition does)."""
     with sessions() as s:
-        s.execute(update(ApiKey).where(ApiKey.key_id == key_id,
-                                       ApiKey.revoked_at.is_(None))
-                  .values(revoked_at=_now()))
-        s.commit()
         row = s.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
         if row is None: raise ApiKeyNotFound(key_id)
+        claimed = s.execute(update(ApiKey).where(
+            ApiKey.key_id == key_id, ApiKey.revoked_at.is_(None))
+            .values(revoked_at=_now())).rowcount
+        if claimed == 1:
+            _audit(s, "revoked", row, actor_id)
+        s.commit(); s.refresh(row)
         return _meta(row)
 
 def _rotate_once(sessions, key_id, created_by="admin"):
@@ -148,7 +162,10 @@ def _rotate_once(sessions, key_id, created_by="admin"):
             raise ApiKeyConflict(f"cannot rotate key with invalid scope: {e}")
         row, plaintext = _new_row(tenant, principal_id, old.role, projects,
                                   _aware(old.expires_at), created_by)
-        s.add(row); s.commit(); s.refresh(row)
+        s.add(row)
+        _audit(s, "rotated", old, created_by, {"rotated_to": row.key_id})
+        _audit(s, "created", row, created_by, {"rotated_from": key_id})
+        s.commit(); s.refresh(row)
         out = _meta(row)
     out["api_key"] = plaintext
     out["rotated_from"] = key_id
@@ -158,6 +175,27 @@ def has_active_api_key(sessions):
     with sessions() as s:
         rows = s.scalars(select(ApiKey).where(ApiKey.revoked_at.is_(None))).all()
         return any(r.expires_at is None or _aware(r.expires_at) > _now() for r in rows)
+
+def _audit_auth(s, row, event_type, reason=None):
+    """Sampled auth audit (v0.8): at most one event per key+type per
+    60s, so unauthenticated traffic cannot flood the trail, and only
+    for a KNOWN key_id (unknown/malformed ids record nothing).
+    Best-effort: an audit write failure never changes the auth
+    outcome. Caller commits."""
+    try:
+        last = s.scalar(select(ApiKeyAuditEvent.created_at).where(
+            ApiKeyAuditEvent.key_id == row.key_id,
+            ApiKeyAuditEvent.event_type == event_type)
+            .order_by(ApiKeyAuditEvent.id.desc()).limit(1))
+        if last is not None and (_now() - _aware(last)).total_seconds() <= 60:
+            return
+        _audit(s, event_type, row,
+               row.principal_id if event_type == "auth_succeeded"
+               else "unauthenticated",
+               {"reason": reason} if reason else {})
+    except Exception:
+        s.rollback()
+
 
 def principal_for_db_key(sessions, presented):
     """Principal for a presented DB key, None if it is not a DB key at
@@ -170,18 +208,21 @@ def principal_for_db_key(sessions, presented):
         return False
     with sessions() as s:
         row = s.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
-        if row is None or not hmac.compare_digest(_hash(secret), row.key_hash):
+        if row is None:
+            return False  # unknown key_id: nothing to audit against
+        def fail(reason):
+            _audit_auth(s, row, "auth_failed", reason)
+            try: s.commit()
+            except Exception: s.rollback()
             return False
+        if not hmac.compare_digest(_hash(secret), row.key_hash):
+            return fail("wrong_secret")
         if row.revoked_at is not None:
-            return False
+            return fail("revoked")
         if row.expires_at is not None and _aware(row.expires_at) <= _now():
-            return False
+            return fail("expired")
         if row.role not in ("user", "admin"):  # defence in depth vs CHECK
-            return False
-        now = _now()
-        if row.last_used_at is None or (now - _aware(row.last_used_at)).total_seconds() > 60:
-            s.execute(update(ApiKey).where(ApiKey.id == row.id)
-                      .values(last_used_at=now)); s.commit()
+            return fail("invalid_role")
         # Defence in depth vs pre-fix rows: normalise stored ids and
         # fail closed if a user row carries a wildcard tenant/project.
         tenant = row.tenant_id.strip() if isinstance(row.tenant_id, str) else ""
@@ -190,9 +231,18 @@ def principal_for_db_key(sessions, presented):
         principal_id = row.principal_id.strip() \
             if isinstance(row.principal_id, str) else ""
         if not principal_id:
-            return False
+            return fail("invalid_scope")
         if row.role == "user" and (not tenant or tenant == "*" or "*" in projects):
-            return False
+            return fail("invalid_scope")
+        now = _now()
+        if row.last_used_at is None or (now - _aware(row.last_used_at)).total_seconds() > 60:
+            # Sampled success audit rides the throttled last_used
+            # write: at most one auth_succeeded per key per minute.
+            s.execute(update(ApiKey).where(ApiKey.id == row.id)
+                      .values(last_used_at=now))
+            _audit_auth(s, row, "auth_succeeded")
+            try: s.commit()
+            except Exception: s.rollback()
         return Principal(principal_id, row.role, projects,
                          "*" if row.role == "admin" else tenant)
 
@@ -209,8 +259,29 @@ def _retry_locked(fn):
                 raise
             time.sleep(0.02 * (attempt + 1))
 
-def revoke_api_key(sessions, key_id):
-    return _retry_locked(lambda: _revoke_once(sessions, key_id))
+def list_audit_events(sessions, tenant_id=None, key_id=None,
+                      event_type=None, limit=100):
+    """Newest first, metadata only (detail never holds secrets)."""
+    limit = max(1, min(int(limit or 100), 500))
+    with sessions() as s:
+        q = select(ApiKeyAuditEvent).order_by(ApiKeyAuditEvent.id.desc())
+        if tenant_id and tenant_id.strip():
+            q = q.where(ApiKeyAuditEvent.tenant_id == tenant_id.strip())
+        if key_id and key_id.strip():
+            q = q.where(ApiKeyAuditEvent.key_id == key_id.strip())
+        if event_type and event_type.strip():
+            q = q.where(ApiKeyAuditEvent.event_type == event_type.strip())
+        return [{"id": e.id, "event_type": e.event_type, "key_id": e.key_id,
+                 "tenant_id": e.tenant_id, "principal_id": e.principal_id,
+                 "role": e.role, "actor_id": e.actor_id,
+                 "detail": json.loads(e.detail or "{}"),
+                 "created_at": _aware(e.created_at).isoformat()
+                 if e.created_at else None}
+                for e in s.scalars(q.limit(limit))]
+
+
+def revoke_api_key(sessions, key_id, actor_id="admin"):
+    return _retry_locked(lambda: _revoke_once(sessions, key_id, actor_id))
 
 def rotate_api_key(sessions, key_id, created_by="admin"):
     return _retry_locked(lambda: _rotate_once(sessions, key_id, created_by))

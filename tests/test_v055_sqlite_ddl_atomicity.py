@@ -192,7 +192,9 @@ def test_retry_after_ddl_rollback_succeeds_and_is_idempotent(
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     # FK definition, index and trigger preserved.
     fks = con.execute("PRAGMA foreign_key_list(alerts)").fetchall()
+    # v0.8: single-column FK upgraded to composite tenant FK.
     assert [(f[2], f[3], f[4], f[6]) for f in fks] == [
+        ("budgets", "tenant_id", "tenant_id", "CASCADE"),
         ("budgets", "budget_id", "id", "CASCADE")]
     names = {r[0] for r in con.execute(
         "SELECT name FROM sqlite_master WHERE type IN ('index','trigger')")}

@@ -548,3 +548,51 @@ Admin endpoints require an explicit `admin` principal.
 - PostgreSQL MCP coverage expanded to all five tools, identical
   project/user ids across tenants, cross-tenant write denial, and
   the invalid-env-config case.
+
+## v0.8.0 — Composite tenant FKs + API-key audit events
+
+Steps were implemented and verified sequentially: audit/design,
+PostgreSQL constraints, SQLite migration, audit-event design and
+implementation, then regression tests.
+
+- **Database-enforced tenant boundary.** Every tenant-owned
+  relationship now has a composite foreign key, so direct SQL and
+  future code paths that forget a tenant filter still cannot create
+  cross-tenant references:
+  `alerts(tenant_id, budget_id) → budgets(tenant_id, id)`
+  (ON DELETE CASCADE),
+  `usage_logs(tenant_id, reservation_id) → budget_reservations(tenant_id, id)`,
+  and `budget_reservations(tenant_id, usage_log_id) → usage_logs(tenant_id, id)`
+  (NULL reference = unchecked, as usual). Parents carry
+  `UNIQUE(tenant_id, id)`. `api_keys`/audit events have no tenants
+  table to reference and pricing is global, so no further composite
+  FK is feasible without introducing a tenants table.
+- **Migration.** Fresh databases get the FKs from the models.
+  Upgraded databases gain them in the existing migration
+  transaction (PostgreSQL `ADD CONSTRAINT`; SQLite table rebuild
+  preserving FKs/CHECKs/indexes/triggers, FK enforcement off only
+  around the rebuild, `foreign_key_check` before commit).
+  Existing tables are migrated before `create_all` so fresh child
+  tables reference already-upgraded parents. Pre-existing
+  orphan/cross-tenant rows (only reachable by direct DB edits; the
+  application never writes them) fail the migration closed with
+  per-constraint counts and roll everything back — fix those rows
+  and restart to retry; accounting rows are never silently deleted
+  or reassigned.
+- **API-key audit trail.** New append-only `api_key_audit_events`
+  table (no update/delete endpoint; no FK to `api_keys`, so the
+  trail survives key-row deletion). `created`/`revoked`/`rotated`
+  are written in the same transaction as the operation they record
+  (idempotent re-revoke records nothing; rotation records both
+  sides). Auth events are sampled — at most one
+  `auth_succeeded`/`auth_failed` per key per minute, failed only
+  for a known `key_id` with a safe reason
+  (`wrong_secret`/`revoked`/`expired`/`invalid_scope`) — so
+  unauthenticated traffic cannot flood the trail. Events never
+  contain the secret or its hash. Admins read them via
+  `GET /api-keys/audit-events[?tenant_id=&key_id=&event_type=&limit=]`
+  (newest first, limit capped at 500).
+- Honest limits unchanged: admins are global root credentials, no
+  rate limiting, MCP is single-principal local stdio only, and the
+  audit trail is append-only by application convention (a database
+  operator can still alter it; no hash-chaining).

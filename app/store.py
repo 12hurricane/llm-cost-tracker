@@ -7,8 +7,9 @@ import threading
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import (Boolean, CheckConstraint, Date, DateTime, Integer, Numeric, String,
-                        Text, UniqueConstraint, create_engine, event, inspect, text)
+from sqlalchemy import (Boolean, CheckConstraint, Date, DateTime, ForeignKeyConstraint,
+                        Integer, Numeric, String, Text, UniqueConstraint,
+                        create_engine, event, inspect, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -39,8 +40,18 @@ class UsageLog(Base):
     __tablename__ = "usage_logs"
     # Idempotency keys are scoped to the caller: two projects may reuse
     # the same key without colliding (NULL keys stay distinct).
-    __table_args__ = (UniqueConstraint("tenant_id", "project_id", "user_id", "idempotency_key",
-                                       name="uq_usage_logs_scoped_idempotency"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "project_id", "user_id", "idempotency_key",
+                         name="uq_usage_logs_scoped_idempotency"),
+        # Referenced by budget_reservations' composite tenant FK.
+        UniqueConstraint("tenant_id", "id", name="uq_usage_logs_tenant_id"),
+        # v0.8: a usage log may only reference a reservation of the
+        # SAME tenant (NULL reservation_id = direct log, unchecked).
+        ForeignKeyConstraint(
+            ["tenant_id", "reservation_id"],
+            ["budget_reservations.tenant_id", "budget_reservations.id"],
+            name="fk_usage_logs_tenant_reservation"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(String(50), index=True)
     model: Mapped[str] = mapped_column(String(100), index=True)
@@ -69,9 +80,12 @@ class Budget(Base):
     __tablename__ = "budgets"
     # One budget per tenant+scope+period: duplicates made enforcement
     # ambiguous (which limit applies?). set_budget upserts this row.
-    __table_args__ = (UniqueConstraint(
-        "tenant_id", "scope", "scope_id", "period",
-        name="uq_budgets_tenant_scope_period"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "scope", "scope_id", "period",
+                         name="uq_budgets_tenant_scope_period"),
+        # Referenced by alerts' composite tenant FK.
+        UniqueConstraint("tenant_id", "id", name="uq_budgets_tenant_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     scope: Mapped[str] = mapped_column(String(20))          # "project" | "user"
@@ -89,6 +103,17 @@ class BudgetReservation(Base):
     while the provider request is in flight.
     """
     __tablename__ = "budget_reservations"
+    __table_args__ = (
+        # Referenced by usage_logs' composite tenant FK.
+        UniqueConstraint("tenant_id", "id",
+                         name="uq_budget_reservations_tenant_id"),
+        # v0.8: settlement may only point at a usage log of the SAME
+        # tenant (NULL usage_log_id = not settled, unchecked).
+        ForeignKeyConstraint(
+            ["tenant_id", "usage_log_id"],
+            ["usage_logs.tenant_id", "usage_logs.id"],
+            name="fk_budget_reservations_tenant_usage"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     project_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
@@ -107,8 +132,15 @@ class Alert(Base):
     __tablename__ = "alerts"
     # One alert per budget + period + threshold: monthly alerts reset
     # each period, and concurrent settlements cannot duplicate them.
-    __table_args__ = (UniqueConstraint("tenant_id", "budget_id", "period_start", "threshold_pct",
-                                       name="uq_alerts_budget_period_threshold"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "budget_id", "period_start", "threshold_pct",
+                         name="uq_alerts_budget_period_threshold"),
+        # v0.8: an alert may only reference a budget of the SAME
+        # tenant; deleting that budget cascades to its alerts.
+        ForeignKeyConstraint(
+            ["tenant_id", "budget_id"], ["budgets.tenant_id", "budgets.id"],
+            name="fk_alerts_tenant_budget", ondelete="CASCADE"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     budget_id: Mapped[int] = mapped_column(Integer, index=True)
@@ -145,6 +177,37 @@ class ApiKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str] = mapped_column(String(100), default="admin")
+
+
+class ApiKeyAuditEvent(Base):
+    """Append-only API-key audit trail (v0.8).
+
+    One row per lifecycle/auth event, written in the SAME transaction
+    as the create/revoke/rotate it records (auth events are sampled,
+    see app/apikeys.py). Never contains the secret or its hash —
+    key_id is the public identifier. Deliberately NO foreign key to
+    api_keys: the trail must survive deletion of a key row, and
+    failed-auth events reference the presented key_id. There is no
+    update/delete endpoint; rows are only ever inserted and read.
+    """
+    __tablename__ = "api_key_audit_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('created','revoked','rotated',"
+            "'auth_succeeded','auth_failed')",
+            name="ck_api_key_audit_event_type"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(30), index=True)
+    key_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), index=True)
+    principal_id: Mapped[str] = mapped_column(String(100), index=True)
+    role: Mapped[str] = mapped_column(String(10))
+    actor_id: Mapped[str] = mapped_column(String(100), index=True)
+    detail: Mapped[str] = mapped_column(Text, default="{}")  # JSON, no secrets
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
+        index=True)
 
 
 # Columns added after the first release; create_all does not alter existing
@@ -192,7 +255,8 @@ def _sqlite_split_top_level(body):
     return parts
 
 
-def _sqlite_transform_table_sql(sql, table, transform_segment):
+def _sqlite_transform_table_sql(sql, table, transform_segment,
+                                extra_segments=()):
     """Rename table to <table>_new, applying transform_segment to each
     top-level definition; a segment returning None is dropped.
     Everything else (FKs, CHECKs, PK, WITHOUT ROWID/STRICT) is kept
@@ -223,6 +287,7 @@ def _sqlite_transform_table_sql(sql, table, transform_segment):
     segments = [transform_segment(seg)
                 for seg in _sqlite_split_top_level(body)]
     segments = [seg for seg in segments if seg is not None]
+    segments.extend(extra_segments)
     return (f'CREATE TABLE "{table}_new" ('
             + ", ".join(seg.strip() for seg in segments) + ")" + suffix)
 
@@ -450,6 +515,131 @@ def _sqlite_enforce_tenant_not_null(conn, table):
         conn, table,
         _sqlite_transform_table_sql(row[0], table, make_not_null))
 
+# --- v0.8 composite tenant foreign keys -------------------------------
+# Application-level tenant filtering existed since v0.5; these make
+# the DATABASE reject cross-tenant references even for direct SQL /
+# future code paths that forget a filter. Every tenant-owned
+# relationship in the schema is covered:
+#   alerts(tenant_id, budget_id)            -> budgets(tenant_id, id)
+#   usage_logs(tenant_id, reservation_id)   -> budget_reservations(...)
+#   budget_reservations(tenant_id, usage_log_id) -> usage_logs(...)
+# api_keys/api_key_audit_events carry tenant_id but there is no
+# tenants table to reference, and pricing_versions is global, so no
+# further composite FK is feasible without a tenants table.
+_COMPOSITE_TENANT_FKS = (
+    # (constraint name, child, ref column, parent, on-delete or None)
+    ("fk_alerts_tenant_budget", "alerts", "budget_id", "budgets", "CASCADE"),
+    ("fk_usage_logs_tenant_reservation", "usage_logs", "reservation_id",
+     "budget_reservations", None),
+    ("fk_budget_reservations_tenant_usage", "budget_reservations",
+     "usage_log_id", "usage_logs", None),
+)
+# Referenced (tenant_id, id) must be unique in each parent.
+_TENANT_ID_UNIQUE_PARENTS = ("budgets", "budget_reservations", "usage_logs")
+
+
+def _composite_fk_exists(engine, conn, name, child, ref, parent):
+    if engine.dialect.name == "sqlite":
+        groups = {}
+        for row in conn.execute(
+                text(f"PRAGMA foreign_key_list({child})")).fetchall():
+            # (id, seq, table, from, to, on_update, on_delete, match)
+            groups.setdefault(row[0], []).append(row)
+        for rows in groups.values():
+            pairs = [(r[3], r[4]) for r in sorted(rows, key=lambda r: r[1])]
+            if rows[0][2] == parent and pairs == [("tenant_id", "tenant_id"),
+                                                  (ref, "id")]:
+                return True
+        return False
+    return bool(conn.execute(text(
+        "SELECT 1 FROM pg_constraint WHERE conname=:n AND contype='f' "
+        f"AND conrelid = '{child}'::regclass"), {"n": name}).fetchone())
+
+
+def _sqlite_add_composite_fk(conn, name, child, ref, parent, ondelete):
+    """SQLite cannot ALTER TABLE ADD CONSTRAINT: rebuild the child
+    from its original definition, dropping any pre-v0.8 single-column
+    FK to the same parent (inline REFERENCES or table-level) and
+    appending the composite constraint. FK enforcement is OFF for
+    the whole migration transaction (see _migrate); the caller's
+    foreign_key_check verifies the result before COMMIT."""
+    def strip_old_fk(seg):
+        stripped = seg.strip()
+        if re.match(r"(?is)(CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(", stripped):
+            if re.search(rf"(?is)REFERENCES\s+\"?{parent}\"?\b", stripped):
+                return None  # superseded by the composite FK
+            return seg
+        if _segment_column(seg) == ref:
+            seg = re.sub(
+                rf"(?is)\s+REFERENCES\s+\"?{parent}\"?\s*\([^)]*\)"
+                r"(\s+ON\s+(DELETE|UPDATE)\s+"
+                r"(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION))*",
+                "", seg)
+        return seg
+    row = conn.execute(text(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=:t"),
+        {"t": child}).fetchone()
+    clause = (f'CONSTRAINT "{name}" FOREIGN KEY ("tenant_id", "{ref}") '
+              f'REFERENCES "{parent}" ("tenant_id", "id")')
+    if ondelete:
+        clause += f" ON DELETE {ondelete}"
+    _sqlite_rebuild_table(
+        conn, child,
+        _sqlite_transform_table_sql(row[0], child, strip_old_fk,
+                                    extra_segments=(clause,)))
+
+
+def _ensure_composite_tenant_fks(engine, conn, insp):
+    """Add the v0.8 composite FKs to upgraded databases (fresh DBs
+    already have them from the models). Runs last in migration:
+    tenant columns exist, are backfilled/NOT NULL, budgets deduped.
+
+    Existing rows that already violate a relationship (orphan or
+    cross-tenant reference — only reachable by direct DB edits, the
+    application never writes them) fail the migration closed with
+    counts, rolling everything back: silently deleting/reassigning
+    accounting rows, or skipping the constraint while claiming it,
+    would both be worse. Fix the rows and restart to retry."""
+    for parent in _TENANT_ID_UNIQUE_PARENTS:
+        if insp.has_table(parent):
+            _ensure_unique(engine, conn, parent,
+                           f"uq_{parent}_tenant_id_idx",
+                           ("tenant_id", "id"))
+    missing = []
+    for name, child, ref, parent, ondelete in _COMPOSITE_TENANT_FKS:
+        if not (insp.has_table(child) and insp.has_table(parent)):
+            continue
+        if not _composite_fk_exists(engine, conn, name, child, ref, parent):
+            missing.append((name, child, ref, parent, ondelete))
+    if not missing:
+        return
+    violations = []
+    for name, child, ref, parent, _ondelete in missing:
+        count = conn.execute(text(
+            f"SELECT COUNT(*) FROM {child} c "
+            f"LEFT JOIN {parent} p ON p.tenant_id = c.tenant_id "
+            f"AND p.id = c.{ref} "
+            f"WHERE c.{ref} IS NOT NULL AND p.id IS NULL")).scalar()
+        if count:
+            violations.append(f"{name}: {count} orphan/cross-tenant row(s) "
+                              f"in {child}")
+    if violations:
+        raise RuntimeError(
+            "cannot add composite tenant foreign keys; fix these rows "
+            "and restart (migration rolled back, nothing changed): "
+            + "; ".join(violations))
+    for name, child, ref, parent, ondelete in missing:
+        if engine.dialect.name == "sqlite":
+            _sqlite_add_composite_fk(conn, name, child, ref, parent, ondelete)
+        else:  # PostgreSQL
+            clause = (f'ALTER TABLE {child} ADD CONSTRAINT "{name}" '
+                      f'FOREIGN KEY (tenant_id, {ref}) '
+                      f'REFERENCES {parent} (tenant_id, id)')
+            if ondelete:
+                clause += f" ON DELETE {ondelete}"
+            conn.execute(text(clause))
+
+
 def _migrate_txn(engine, conn, insp):
     """Migration body; caller owns the transaction (and, for SQLite,
     the foreign_keys pragma dance around it)."""
@@ -517,6 +707,9 @@ def _migrate_txn(engine, conn, insp):
                 f"ALTER TABLE {table} ALTER COLUMN tenant_id SET NOT NULL"))
         elif engine.dialect.name == "sqlite":
             _sqlite_enforce_tenant_not_null(conn, table)
+    # v0.8: composite tenant FKs (database-enforced tenant boundary
+    # for alerts/usage/reservations relationships).
+    _ensure_composite_tenant_fks(engine, conn, insp)
 
 
 def _migrate(engine):
@@ -570,12 +763,24 @@ def _migrate(engine):
                     raise RuntimeError(
                         "SQLite migration transaction did not start; "
                         "refusing to run DDL outside a transaction")
-                before = {tuple(r) for r in txn.execute(
-                    text("PRAGMA foreign_key_check")).fetchall()}
+                try:
+                    before = {tuple(r) for r in txn.execute(
+                        text("PRAGMA foreign_key_check")).fetchall()}
+                except Exception as e:
+                    # A child table created fresh (composite FK) can
+                    # reference a not-yet-upgraded parent lacking the
+                    # (tenant_id, id) unique target: SQLite reports
+                    # "foreign key mismatch" instead of violations.
+                    # The migration itself adds the missing columns/
+                    # uniques, so baseline is unknown (None) and any
+                    # violation left afterwards fails closed below.
+                    if "foreign key mismatch" not in str(e).lower():
+                        raise
+                    before = None
                 _migrate_txn(engine, txn, insp)
                 after = {tuple(r) for r in txn.execute(
                     text("PRAGMA foreign_key_check")).fetchall()}
-                introduced = after - before
+                introduced = after if before is None else after - before
                 if introduced:
                     raise RuntimeError(
                         "migration introduced foreign key violations: "
@@ -624,6 +829,13 @@ def make_session_factory(database_url: str | None = None):
                     "SELECT pg_advisory_lock(:k)"), {"k": _MIGRATION_LOCK_KEY})
                 lock_conn.commit()
                 try:
+                    # v0.8: migrate existing tables BEFORE create_all
+                    # so a fresh child table's composite FK references
+                    # an already-upgraded parent (tenant column +
+                    # (tenant_id, id) unique), then migrate again for
+                    # anything create_all just added. Both passes are
+                    # idempotent and run under the advisory lock.
+                    _migrate(engine)
                     Base.metadata.create_all(engine)
                     _migrate(engine)
                 finally:
@@ -632,6 +844,7 @@ def make_session_factory(database_url: str | None = None):
                         {"k": _MIGRATION_LOCK_KEY})
                     lock_conn.commit()
         else:
+            _migrate(engine)  # upgrade existing tables first (see above)
             Base.metadata.create_all(engine)
             _migrate(engine)
     return sessionmaker(bind=engine, expire_on_commit=False)

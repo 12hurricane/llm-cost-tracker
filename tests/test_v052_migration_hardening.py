@@ -80,7 +80,9 @@ def test_sqlite_rebuild_preserves_fk_check_unique_index_trigger(tmp_path):
         assert col[3] == 1, f"{table}.tenant_id still nullable"
     # FK preserved on alerts and actually enforced / cascading.
     fks = con.execute("PRAGMA foreign_key_list(alerts)").fetchall()
+    # v0.8: single-column FK upgraded to composite tenant FK.
     assert [(f[2], f[3], f[4], f[6]) for f in fks] == [
+        ("budgets", "tenant_id", "tenant_id", "CASCADE"),
         ("budgets", "budget_id", "id", "CASCADE")]
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("INSERT INTO alerts (tenant_id,budget_id,period_start,"

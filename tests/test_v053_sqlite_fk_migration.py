@@ -39,7 +39,10 @@ def test_parent_child_survive_rebuild_with_fk_enforcement(tmp_path):
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     # FK still defined, enforced, and cascading after migration.
     fks = con.execute("PRAGMA foreign_key_list(alerts)").fetchall()
-    assert [(f[2], f[3], f[6]) for f in fks] == [("budgets", "budget_id", "CASCADE")]
+    # v0.8: composite tenant FK, still cascading.
+    assert [(f[2], f[3], f[6]) for f in fks] == [
+        ("budgets", "tenant_id", "CASCADE"),
+        ("budgets", "budget_id", "CASCADE")]
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("INSERT INTO alerts (tenant_id,budget_id,period_start,"
                     "threshold_pct,spent_usd) VALUES ('acme',999,'2027-02-01',50,0.5)")

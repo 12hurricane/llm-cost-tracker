@@ -38,7 +38,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.7.1", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.8.0", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -343,10 +343,21 @@ def list_api_keys(tenant_id: str | None = None):
     """Admin only. Metadata only — never secret or hash."""
     return _apikeys.list_api_keys(tracker.session_factory, tenant_id)
 
+@app.get("/api-keys/audit-events", dependencies=[Depends(require_admin)])
+def list_api_key_audit_events(tenant_id: str | None = None,
+                              key_id: str | None = None,
+                              event_type: str | None = None,
+                              limit: int = 100):
+    """Admin only. Append-only key audit trail (v0.8), newest first;
+    never contains secrets or hashes."""
+    return _apikeys.list_audit_events(tracker.session_factory, tenant_id,
+                                      key_id, event_type, limit)
+
 @app.post("/api-keys/{key_id}/revoke")
 def revoke_api_key(key_id: str, principal=Depends(require_admin)):
     try:
-        return _apikeys.revoke_api_key(tracker.session_factory, key_id)
+        return _apikeys.revoke_api_key(tracker.session_factory, key_id,
+                                       actor_id=principal.id)
     except _apikeys.ApiKeyNotFound:
         raise HTTPException(404, "unknown key_id")
 

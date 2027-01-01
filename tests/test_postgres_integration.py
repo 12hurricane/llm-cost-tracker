@@ -740,3 +740,57 @@ def test_pg_mcp_auth_tenant_isolation(pg, monkeypatch):
     apikeys.revoke_api_key(tracker.session_factory, acme["key_id"])
     with pytest.raises(tools.McpAuthError):
         tools.get_project_spending("production")
+
+
+def test_pg_composite_tenant_fks_and_api_key_audit(pg):
+    """v0.8 on PostgreSQL: DB rejects cross-tenant references via
+    direct SQL; audit trail records create/rotate/revoke/auth."""
+    from sqlalchemy.exc import IntegrityError
+    from app import apikeys
+    t = pg()
+    t.set_budget("project", "production", "10", tenant_id="acme")
+    r = t.reserve_budget("production", "alice", "0.01", tenant_id="acme")
+    settled = t.settle_reservation(r["id"], "groq",
+                                   "llama-3.1-8b-instant", 100, 10)
+    assert settled["tenant_id"] == "acme"
+    with t.session_factory() as s:
+        names = {row[0] for row in s.execute(text(
+            "SELECT conname FROM pg_constraint WHERE contype='f'")).fetchall()}
+        assert {"fk_alerts_tenant_budget",
+                "fk_usage_logs_tenant_reservation",
+                "fk_budget_reservations_tenant_usage"} <= names
+        acme_budget = s.execute(text(
+            "SELECT id FROM budgets WHERE tenant_id='acme'")).scalar()
+        for sql, params in (
+            ("INSERT INTO alerts (tenant_id,budget_id,period_start,"
+             "threshold_pct,spent_usd,created_at) VALUES "
+             "('globex',:b,'2027-01-01',50,0.5,now())", {"b": acme_budget}),
+            ("INSERT INTO usage_logs (provider,model,tenant_id,project_id,"
+             "user_id,input_tokens,output_tokens,actual_cost,"
+             "pricing_version,reservation_id,created_at) VALUES "
+             "('g','m','globex','production','alice',1,1,0.001,1,:r,now())",
+             {"r": r["id"]}),
+            ("INSERT INTO budget_reservations (tenant_id,project_id,user_id,"
+             "amount_usd,status,usage_log_id,created_at) VALUES "
+             "('globex','production','alice',0.01,'settled',:u,now())",
+             {"u": settled["id"]}),
+        ):
+            with pytest.raises(IntegrityError):
+                with s.begin_nested():
+                    s.execute(text(sql), params)
+    k = apikeys.create_api_key(t.session_factory, tenant_id="acme",
+                               principal_id="alice", role="user",
+                               projects=["production"], created_by="ops")
+    assert apikeys.principal_for_db_key(
+        t.session_factory, k["api_key"]) is not None
+    assert apikeys.principal_for_db_key(
+        t.session_factory, k["api_key"] + "x") is False
+    rot = apikeys.rotate_api_key(t.session_factory, k["key_id"],
+                                 created_by="ops")
+    apikeys.revoke_api_key(t.session_factory, rot["key_id"], actor_id="ops")
+    apikeys.revoke_api_key(t.session_factory, rot["key_id"], actor_id="ops")
+    events = apikeys.list_audit_events(t.session_factory, tenant_id="acme")
+    assert [e["event_type"] for e in reversed(events)] == [
+        "created", "auth_succeeded", "auth_failed", "rotated",
+        "created", "revoked"]
+    assert all(k["api_key"] not in json.dumps(e) for e in events)
