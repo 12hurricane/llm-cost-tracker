@@ -1035,3 +1035,15 @@ def test_pg_historical_key_metadata_withheld(pg):
     assert meta["projects"] == ["production", "[withheld]"]
     revoked = apikeys.revoke_api_key(factory, k["key_id"])
     assert token not in json.dumps(revoked)
+    # Nonconforming historical key_id (not 16 lowercase hex) withheld
+    # from metadata and audit reads on PG too; valid id unchanged.
+    assert meta["key_id"] == k["key_id"]
+    fake = token[:32]
+    with factory() as s:
+        row = s.scalar(sa_select(ApiKey))
+        row.key_id = fake
+        s.commit()
+    meta = apikeys.list_api_keys(factory)[0]
+    assert meta["key_id"] == "[withheld]"
+    assert fake not in json.dumps(meta)
+    assert fake not in json.dumps(apikeys.list_audit_events(factory))

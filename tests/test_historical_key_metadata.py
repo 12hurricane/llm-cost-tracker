@@ -73,3 +73,32 @@ def test_rest_get_api_keys_withholds(monkeypatch):
     assert r.json()[0]["principal_id"] == "[withheld]"
     r = c.post(f"/api-keys/{k['key_id']}/revoke", headers=admin)
     assert r.status_code == 200 and TOKEN not in r.text
+
+def test_nonconforming_historical_key_id_withheld():
+    # Generated ids are exactly 16 lowercase hex chars; anything else
+    # in a historical/corrupted row (32-char token, uppercase, short,
+    # arbitrary word) must not be echoed by metadata or audit reads.
+    sessions = make_session_factory("sqlite:///:memory:")
+    for fake in (TOKEN[:32], "0123456789ABCDEF", "abc123",
+                 "secretvalue", "0123456789abcdef0"):
+        k = apikeys.create_api_key(sessions, tenant_id="acme",
+                                   principal_id="alice", role="user",
+                                   projects=["production"],
+                                   created_by="ops")
+        assert len(k["key_id"]) == 16  # valid id returned unchanged
+        with sessions() as s:
+            row = s.scalar(select(ApiKey).where(
+                ApiKey.key_id == k["key_id"]))
+            row.key_id = fake
+            s.commit()
+        meta = [m for m in apikeys.list_api_keys(sessions)
+                if m["key_id"] == "[withheld]"]
+        assert meta and fake not in json.dumps(
+            apikeys.list_api_keys(sessions))
+        revoked = apikeys.revoke_api_key(sessions, fake)
+        assert revoked["key_id"] == "[withheld]"
+        assert fake not in json.dumps(revoked)
+        assert fake not in json.dumps(apikeys.list_audit_events(sessions))
+        with sessions() as s:  # stored row not silently modified
+            assert s.scalar(select(ApiKey).where(
+                ApiKey.key_id == fake)) is not None

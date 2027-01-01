@@ -90,13 +90,16 @@ _AUDIT_EVENT_TYPES = ("created", "revoked", "rotated",
 # Anything else — unknown fields, nested objects, wrong types,
 # secret/hash/header-shaped values — is rejected outright, never
 # truncated or partially sanitised.
-# Detail key_id values must be EXACTLY the generated public format
-# (secrets.token_hex(8) = 16 lowercase hex chars). Arbitrary strings
-# such as "secretvalue" are not proven public ids and are rejected.
+# Every key_id value returned or stored in audit metadata must be
+# EXACTLY the generated public format (secrets.token_hex(8) = 16
+# lowercase hex chars). Arbitrary strings such as "secretvalue" or a
+# 32-char URL-safe token are not proven public ids: a historical or
+# corrupted row carrying one is withheld, never echoed.
 _KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
-# The audit row's own key_id column may still reference a pre-existing
-# stored row id; that column only accepts a safe identifier shape.
-_ROW_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+def _safe_key_id(value):
+    v = value.strip() if isinstance(value, str) else ""
+    return v if _KEY_ID_RE.match(v) else "[withheld]"
 _AUTH_FAIL_REASONS = ("wrong_secret", "revoked", "expired",
                       "invalid_role", "invalid_scope")
 _DETAIL_SCHEMA = {
@@ -164,8 +167,7 @@ def _audit(s, event_type, row, actor_id, detail=None):
             else "[withheld]"
     s.add(ApiKeyAuditEvent(
         event_type=event_type,
-        key_id=row.key_id.strip() if isinstance(row.key_id, str)
-        and _ROW_KEY_ID_RE.match(row.key_id.strip()) else "[withheld]",
+        key_id=_safe_key_id(row.key_id),
         tenant_id=stored(row.tenant_id, allow_wildcard=True),
         principal_id=stored(row.principal_id), role=row.role,
         actor_id=actor or "admin", detail=json.dumps(detail)))
@@ -186,8 +188,7 @@ def _meta(row):
         projects = []
     if not isinstance(projects, list):
         projects = []
-    return {"key_id": row.key_id if isinstance(row.key_id, str)
-            and _ROW_KEY_ID_RE.match(row.key_id) else "[withheld]",
+    return {"key_id": _safe_key_id(row.key_id),
             "tenant_id": _safe_meta_identity(row.tenant_id, True),
             "principal_id": _safe_meta_identity(row.principal_id),
             "role": row.role,
@@ -415,8 +416,7 @@ def list_audit_events(sessions, tenant_id=None, key_id=None,
             return v if valid_identity(v, allow_wildcard=allow_wildcard) \
                 else "[withheld]"
         return [{"id": e.id, "event_type": e.event_type,
-                 "key_id": e.key_id if isinstance(e.key_id, str)
-                 and _ROW_KEY_ID_RE.match(e.key_id.strip()) else "[withheld]",
+                 "key_id": _safe_key_id(e.key_id),
                  "tenant_id": safe_identity(e.tenant_id, allow_wildcard=True),
                  "principal_id": safe_identity(e.principal_id),
                  "role": e.role, "actor_id": safe_identity(e.actor_id),
