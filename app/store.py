@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (Boolean, Date, DateTime, Integer, Numeric, String,
-                        UniqueConstraint, create_engine, inspect, text)
+                        UniqueConstraint, create_engine, event, inspect, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -211,6 +211,17 @@ def _sqlite_rebuild_table(conn, table, new_sql, drop_indexes=()):
     cols = [r[1] for r in conn.execute(
         text(f"PRAGMA table_xinfo({table})")).fetchall() if r[6] == 0]
     col_list = ", ".join(f'"{c}"' for c in cols)
+    # v0.5.3: DROP TABLE on a parent fires ON DELETE CASCADE in child
+    # tables when FK enforcement is on, silently deleting child rows
+    # (defer_foreign_keys does NOT prevent this). Enforcement can only
+    # be toggled outside a transaction, so _migrate disables it before
+    # BEGIN and restores it after COMMIT (SQLite's documented table-
+    # rebuild procedure). Fail closed rather than cascade-delete.
+    if conn.execute(text("PRAGMA foreign_keys")).scalar():
+        raise RuntimeError(
+            "refusing SQLite table rebuild with PRAGMA foreign_keys=ON: "
+            "DROP TABLE would cascade-delete child rows; disable FK "
+            "enforcement before the migration transaction")
     conn.execute(text("PRAGMA defer_foreign_keys=ON"))
     conn.execute(text(new_sql))
     conn.execute(text(f"INSERT INTO {table}_new ({col_list}) "
@@ -411,73 +422,110 @@ def _sqlite_enforce_tenant_not_null(conn, table):
         conn, table,
         _sqlite_transform_table_sql(row[0], table, make_not_null))
 
+def _migrate_txn(engine, conn, insp):
+    """Migration body; caller owns the transaction (and, for SQLite,
+    the foreign_keys pragma dance around it)."""
+    for table, columns in _ADDED_COLUMNS.items():
+        if not insp.has_table(table):
+            continue
+        existing = {c["name"] for c in insp.get_columns(table)}
+        for name, ddl in columns.items():
+            if name not in existing:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+    # v0.5 tenant backfill (v0.5.1: before NOT NULL enforcement).
+    for table in _TENANT_TABLES:
+        if insp.has_table(table):
+            conn.execute(text(
+                f"UPDATE {table} SET tenant_id='default' "
+                "WHERE tenant_id IS NULL"))
+    if insp.has_table("budgets"):
+        _dedupe_budgets(conn)
+    if insp.has_table("usage_logs"):
+        _ensure_unique(engine, conn, "usage_logs",
+                       "uq_usage_logs_reservation_id", ("reservation_id",))
+        # v0.2: idempotency scoped to caller; remove the old global
+        # unique constraint/index (not just the named index).
+        _drop_legacy_global_idempotency(engine, conn, insp)
+        _drop_plain_index(engine, conn, "usage_logs", "uq_usage_logs_scoped_idempotency")
+        _ensure_unique(
+            engine, conn, "usage_logs", "uq_usage_logs_tenant_idempotency",
+            ("tenant_id", "project_id", "user_id", "idempotency_key"))
+    if engine.dialect.name == "postgresql" and insp.has_table("budget_reservations"):
+        # status was VARCHAR(20) but 'reconciliation_required' needs 23;
+        # SQLite ignored the length, PostgreSQL rejects the update.
+        conn.execute(text(
+            "ALTER TABLE budget_reservations "
+            "ALTER COLUMN status TYPE VARCHAR(30)"))
+    if insp.has_table("alerts"):
+        # Backfill period_start from created_at, dedupe, then enforce.
+        rows = conn.execute(text(
+            "SELECT id, tenant_id, budget_id, threshold_pct, period_start, "
+            "created_at FROM alerts ORDER BY id")).fetchall()
+        seen = set()
+        for rid, tenant, bid, thr, pstart, created in rows:
+            if pstart is None:
+                pstart = str(created)[:10] if created else date.today().isoformat()
+                conn.execute(text("UPDATE alerts SET period_start=:p WHERE id=:i"),
+                             {"p": pstart, "i": rid})
+            key = (tenant, bid, str(pstart)[:10], thr)
+            if key in seen:
+                conn.execute(text("DELETE FROM alerts WHERE id=:i"), {"i": rid})
+            seen.add(key)
+        _drop_plain_index(engine, conn, "alerts", "uq_alerts_budget_period_threshold")
+        _ensure_unique(
+            engine, conn, "alerts", "uq_alerts_tenant_budget_period_threshold",
+            ("tenant_id", "budget_id", "period_start", "threshold_pct"))
+    if insp.has_table("budgets"):
+        _ensure_unique(
+            engine, conn, "budgets", "uq_budgets_tenant_scope_period_idx",
+            ("tenant_id", "scope", "scope_id", "period"))
+    # v0.5.1: tenant_id NOT NULL on upgraded DBs too (fresh DBs
+    # already have it from the model). Backfill above ran first.
+    for table in _TENANT_TABLES:
+        if not insp.has_table(table):
+            continue
+        if engine.dialect.name == "postgresql":
+            conn.execute(text(
+                f"ALTER TABLE {table} ALTER COLUMN tenant_id SET NOT NULL"))
+        elif engine.dialect.name == "sqlite":
+            _sqlite_enforce_tenant_not_null(conn, table)
+
+
 def _migrate(engine):
     insp = inspect(engine)
-    with engine.begin() as conn:
-        for table, columns in _ADDED_COLUMNS.items():
-            if not insp.has_table(table):
-                continue
-            existing = {c["name"] for c in insp.get_columns(table)}
-            for name, ddl in columns.items():
-                if name not in existing:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
-        # v0.5 tenant backfill (v0.5.1: before NOT NULL enforcement).
-        for table in _TENANT_TABLES:
-            if insp.has_table(table):
-                conn.execute(text(
-                    f"UPDATE {table} SET tenant_id='default' "
-                    "WHERE tenant_id IS NULL"))
-        if insp.has_table("budgets"):
-            _dedupe_budgets(conn)
-        if insp.has_table("usage_logs"):
-            _ensure_unique(engine, conn, "usage_logs",
-                           "uq_usage_logs_reservation_id", ("reservation_id",))
-            # v0.2: idempotency scoped to caller; remove the old global
-            # unique constraint/index (not just the named index).
-            _drop_legacy_global_idempotency(engine, conn, insp)
-            _drop_plain_index(engine, conn, "usage_logs", "uq_usage_logs_scoped_idempotency")
-            _ensure_unique(
-                engine, conn, "usage_logs", "uq_usage_logs_tenant_idempotency",
-                ("tenant_id", "project_id", "user_id", "idempotency_key"))
-        if engine.dialect.name == "postgresql" and insp.has_table("budget_reservations"):
-            # status was VARCHAR(20) but 'reconciliation_required' needs 23;
-            # SQLite ignored the length, PostgreSQL rejects the update.
-            conn.execute(text(
-                "ALTER TABLE budget_reservations "
-                "ALTER COLUMN status TYPE VARCHAR(30)"))
-        if insp.has_table("alerts"):
-            # Backfill period_start from created_at, dedupe, then enforce.
-            rows = conn.execute(text(
-                "SELECT id, tenant_id, budget_id, threshold_pct, period_start, "
-                "created_at FROM alerts ORDER BY id")).fetchall()
-            seen = set()
-            for rid, tenant, bid, thr, pstart, created in rows:
-                if pstart is None:
-                    pstart = str(created)[:10] if created else date.today().isoformat()
-                    conn.execute(text("UPDATE alerts SET period_start=:p WHERE id=:i"),
-                                 {"p": pstart, "i": rid})
-                key = (tenant, bid, str(pstart)[:10], thr)
-                if key in seen:
-                    conn.execute(text("DELETE FROM alerts WHERE id=:i"), {"i": rid})
-                seen.add(key)
-            _drop_plain_index(engine, conn, "alerts", "uq_alerts_budget_period_threshold")
-            _ensure_unique(
-                engine, conn, "alerts", "uq_alerts_tenant_budget_period_threshold",
-                ("tenant_id", "budget_id", "period_start", "threshold_pct"))
-        if insp.has_table("budgets"):
-            _ensure_unique(
-                engine, conn, "budgets", "uq_budgets_tenant_scope_period_idx",
-                ("tenant_id", "scope", "scope_id", "period"))
-        # v0.5.1: tenant_id NOT NULL on upgraded DBs too (fresh DBs
-        # already have it from the model). Backfill above ran first.
-        for table in _TENANT_TABLES:
-            if not insp.has_table(table):
-                continue
-            if engine.dialect.name == "postgresql":
-                conn.execute(text(
-                    f"ALTER TABLE {table} ALTER COLUMN tenant_id SET NOT NULL"))
-            elif engine.dialect.name == "sqlite":
-                _sqlite_enforce_tenant_not_null(conn, table)
+    if engine.dialect.name != "sqlite":
+        with engine.begin() as conn:
+            _migrate_txn(engine, conn, insp)
+        return
+    # SQLite documented rebuild procedure (v0.5.3): foreign_keys can
+    # only be toggled outside a transaction, and DROP TABLE on a
+    # parent cascade-deletes children while it is ON. So: OFF before
+    # BEGIN (autocommit), migrate in one transaction, foreign_key_check
+    # before COMMIT (fail/rollback only on violations the migration
+    # itself introduced; pre-existing orphans are not silently fixed
+    # or allowed to brick startup), then restore enforcement ON.
+    with engine.connect() as conn:
+        ac = conn.execution_options(isolation_level="AUTOCOMMIT")
+        ac.execute(text("PRAGMA foreign_keys=OFF"))
+        if ac.execute(text("PRAGMA foreign_keys")).scalar():
+            raise RuntimeError("could not disable SQLite foreign_keys "
+                               "before migration; refusing to rebuild")
+        if conn.in_transaction():  # pragma reads autobegin; clear it
+            conn.rollback()
+        try:
+            with conn.begin():
+                before = {tuple(r) for r in conn.execute(
+                    text("PRAGMA foreign_key_check")).fetchall()}
+                _migrate_txn(engine, conn, insp)
+                after = {tuple(r) for r in conn.execute(
+                    text("PRAGMA foreign_key_check")).fetchall()}
+                introduced = after - before
+                if introduced:
+                    raise RuntimeError(
+                        "migration introduced foreign key violations: "
+                        f"{sorted(introduced)!r}; rolling back")
+        finally:
+            ac.execute(text("PRAGMA foreign_keys=ON"))
 
 
 # Serialises create_all+migrate within a process; PostgreSQL advisory
@@ -495,6 +543,15 @@ def make_session_factory(database_url: str | None = None):
         from sqlalchemy.pool import StaticPool
         kwargs["poolclass"] = StaticPool
     engine = create_engine(url, connect_args=connect_args, **kwargs)
+    if engine.dialect.name == "sqlite":
+        # SQLite FK enforcement is per-connection and off by default;
+        # enable it on every app connection (v0.5.3). _migrate turns
+        # it off only around its rebuild transaction, then restores ON.
+        @event.listens_for(engine, "connect")
+        def _sqlite_fk_on(dbapi_conn, _record):
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
     with _INIT_LOCK:
         if engine.dialect.name == "postgresql":
             # Multi-worker startup: only one process runs DDL/migration;

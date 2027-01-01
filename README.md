@@ -364,3 +364,25 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: env-configured principals (no DB
   membership tables / key rotation), no composite tenant foreign
   keys, MCP trusted local stdio only.
+
+## v0.5.3 — SQLite foreign-key-safe migration
+
+- **Reproduced cascade data loss**: with `PRAGMA foreign_keys=ON`,
+  rebuilding a parent table (`DROP TABLE budgets`) fired
+  `ON DELETE CASCADE` from `alerts.budget_id` and silently deleted
+  alert rows; `PRAGMA defer_foreign_keys=ON` does not prevent this,
+  and the pragma cannot be toggled inside a transaction.
+- **Fix (SQLite's documented rebuild procedure)**: migration now
+  disables FK enforcement *before* `BEGIN` (autocommit), runs in one
+  transaction, runs `PRAGMA foreign_key_check` before `COMMIT`
+  (rolling back if the migration itself introduced violations), and
+  restores enforcement `ON` afterwards. `_sqlite_rebuild_table`
+  fails closed if called with enforcement still on.
+- App SQLite connections now enable `PRAGMA foreign_keys=ON`
+  (per-connection, off by default in SQLite).
+- Regression-tested: parent/child rows survive rebuilds with
+  enforcement on, FK remains defined/enforced/cascading, reruns are
+  idempotent. PostgreSQL path unchanged (advisory lock intact).
+- Honest limits unchanged: env-configured principals (no DB
+  membership tables / key rotation), no composite tenant foreign
+  keys, MCP trusted local stdio only.
