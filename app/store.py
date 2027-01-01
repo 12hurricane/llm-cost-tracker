@@ -1,6 +1,8 @@
 """Persistence: SQLAlchemy. PostgreSQL in production (DATABASE_URL),
 SQLite by default so the demo/tests run with zero setup.
 """
+import hashlib
+import json
 import os
 import re
 import threading
@@ -29,6 +31,48 @@ RECONCILIATION_REASON_CODES = (
     "settlement_failure",
     "reconciliation_update_failure",
 )
+
+
+# --- v0.9.5 audit hash chain -------------------------------------------
+# Threat model: ordinary application users cannot modify audit rows
+# (no update/delete endpoint), but a privileged DB operator could.
+# Each event carries a global sequence, the previous event's hash and
+# its own SHA-256 over a canonical encoding of every stored field, and
+# a singleton head row pins the latest (sequence, hash). Modifying,
+# deleting, reordering or inserting an event breaks verification.
+# LIMIT: this is tamper-EVIDENCE, not tamper-proofing — an operator
+# who can rewrite the whole table AND the head row can recompute a
+# self-consistent chain. Detecting that requires anchoring the head
+# hash outside the database (see README v0.9.5); no external
+# infrastructure is added here.
+AUDIT_GENESIS_HASH = "0" * 64
+
+def _audit_created_iso(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if value.tzinfo is None:  # SQLite drops tz; stored values are UTC
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+def audit_event_hash(sequence, prev_hash, event_type, key_id, tenant_id,
+                     principal_id, role, actor_id, detail, created_at):
+    """SHA-256 over the canonical event encoding. `detail` may be a
+    dict or its stored JSON text; unparseable stored detail hashes as
+    a raw marker so verification fails instead of raising."""
+    if isinstance(detail, str):
+        try:
+            detail = json.loads(detail or "{}")
+        except Exception:
+            detail = {"__unparseable__": detail}
+    payload = {
+        "sequence": int(sequence), "prev_hash": prev_hash,
+        "event_type": event_type, "key_id": key_id,
+        "tenant_id": tenant_id, "principal_id": principal_id,
+        "role": role, "actor_id": actor_id, "detail": detail,
+        "created_at": _audit_created_iso(created_at),
+    }
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class PricingVersionRow(Base):
@@ -246,6 +290,11 @@ class ApiKeyAuditEvent(Base):
                         "AND length(principal_id) > 0 "
                         "AND length(actor_id) > 0",
                         name="ck_api_key_audit_identity"),
+        # v0.9.5 hash chain (see AUDIT_GENESIS_HASH above).
+        UniqueConstraint("sequence", name="uq_api_key_audit_sequence"),
+        CheckConstraint("sequence > 0 AND length(prev_hash) = 64 "
+                        "AND length(event_hash) = 64",
+                        name="ck_api_key_audit_chain"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     event_type: Mapped[str] = mapped_column(String(30), index=True)
@@ -258,6 +307,33 @@ class ApiKeyAuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
         index=True)
+    # Hash-chain position/linkage; assigned under the head-row lock in
+    # app/apikeys._audit, atomically with the recorded operation.
+    sequence: Mapped[int] = mapped_column(BigInteger)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    event_hash: Mapped[str] = mapped_column(String(64))
+
+
+class AuditChainHead(Base):
+    """Singleton (id=1) pin of the audit chain tip (v0.9.5).
+
+    Appends lock this row (SELECT ... FOR UPDATE) before assigning a
+    sequence, so concurrent writers on PostgreSQL serialise and can
+    never fork the chain or reuse a sequence; on SQLite the write
+    lock + bounded retry do the same. Verification compares the
+    recomputed tip against this row, so truncating the last events
+    is detected unless the head is also rewritten (documented
+    limit: anchor the head hash externally to detect that)."""
+    __tablename__ = "api_key_audit_chain_head"
+    __table_args__ = (
+        CheckConstraint("id = 1 AND last_sequence >= 0 "
+                        "AND length(last_hash) = 64",
+                        name="ck_api_key_audit_chain_head"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_sequence: Mapped[int] = mapped_column(BigInteger, default=0)
+    last_hash: Mapped[str] = mapped_column(
+        String(64), default=AUDIT_GENESIS_HASH)
 
 
 class RateLimitBucket(Base):
@@ -293,6 +369,9 @@ _ADDED_COLUMNS = {
                             "reconciliation_reason_code": "VARCHAR(40)",
                             "reconciliation_attempt_count":
                                 "INTEGER DEFAULT 0 NOT NULL"},
+    "api_key_audit_events": {"sequence": "BIGINT",
+                             "prev_hash": "VARCHAR(64)",
+                             "event_hash": "VARCHAR(64)"},
     "alerts": {"period_start": "DATE",
                "tenant_id": "VARCHAR(100) DEFAULT 'default' NOT NULL"},
 }
@@ -771,6 +850,117 @@ def _ensure_audit_checks(engine, conn, insp):
                 f'ADD CONSTRAINT "{name}" CHECK ({clause})'))
 
 
+def _ensure_audit_chain(engine, conn, insp):
+    """v0.9.5: backfill/verify the audit hash chain on upgraded DBs.
+
+    Historical rows (all chain columns NULL) are chained in id order
+    inside the migration transaction — this anchors them from now on;
+    it cannot prove they were untampered before the upgrade, and the
+    README says so. Rows already chained are VERIFIED, never
+    re-hashed: a mismatch (or a mixed chained/unchained table, or a
+    head row disagreeing with the tip) fails the migration closed
+    with everything rolled back, instead of blessing tampered rows.
+    The head table is created by create_all between migration
+    passes, so head sync runs on whichever pass finds it."""
+    if not insp.has_table("api_key_audit_events"):
+        return
+    rows = conn.execute(text(
+        "SELECT id, event_type, key_id, tenant_id, principal_id, role, "
+        "actor_id, detail, created_at, sequence, prev_hash, event_hash "
+        "FROM api_key_audit_events ORDER BY id")).fetchall()
+    chained = [r for r in rows if r[9] is not None]
+    if chained and len(chained) != len(rows):
+        raise RuntimeError(
+            "api_key_audit_events mixes chained and unchained rows; "
+            "refusing to re-hash (possible tampering) — investigate "
+            "and restart (migration rolled back, nothing changed)")
+    prev, tip_seq = AUDIT_GENESIS_HASH, 0
+    if not chained:
+        for seq, r in enumerate(rows, start=1):
+            digest = audit_event_hash(seq, prev, r[1], r[2], r[3], r[4],
+                                      r[5], r[6], r[7], r[8])
+            conn.execute(text(
+                "UPDATE api_key_audit_events SET sequence=:s, "
+                "prev_hash=:p, event_hash=:h WHERE id=:i"),
+                {"s": seq, "p": prev, "h": digest, "i": r[0]})
+            prev, tip_seq = digest, seq
+    else:
+        for expect, r in enumerate(
+                sorted(rows, key=lambda x: x[9]), start=1):
+            digest = audit_event_hash(r[9], r[10], r[1], r[2], r[3],
+                                      r[4], r[5], r[6], r[7], r[8])
+            if r[9] != expect or r[10] != prev or r[11] != digest:
+                raise RuntimeError(
+                    f"audit hash chain verification failed at sequence "
+                    f"{r[9]} during migration; refusing to re-hash "
+                    "(possible tampering) — investigate and restart "
+                    "(migration rolled back, nothing changed)")
+            prev, tip_seq = digest, r[9]
+    # Enforce sequence uniqueness + chain CHECKs + NOT NULL.
+    _ensure_unique(engine, conn, "api_key_audit_events",
+                   "uq_api_key_audit_sequence_idx", ("sequence",))
+    clause = ("sequence > 0 AND length(prev_hash) = 64 "
+              "AND length(event_hash) = 64")
+    if engine.dialect.name == "sqlite":
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='api_key_audit_events'")).fetchone()
+        table_sql = row[0] or "" if row else ""
+        info = conn.execute(text(
+            "PRAGMA table_info(api_key_audit_events)")).fetchall()
+        nullable = {r[1] for r in info if not r[3]}
+        need = [c for c in ("sequence", "prev_hash", "event_hash")
+                if c in nullable]
+        if need or "ck_api_key_audit_chain" not in table_sql:
+            def make_not_null(seg):
+                if _segment_column(seg) in (
+                        "sequence", "prev_hash", "event_hash"):
+                    if not re.search(r"(?i)\bNOT\s+NULL\b", seg):
+                        seg = seg.rstrip() + " NOT NULL"
+                return seg
+            segments = () if "ck_api_key_audit_chain" in table_sql else (
+                f'CONSTRAINT "ck_api_key_audit_chain" CHECK ({clause})',)
+            _sqlite_rebuild_table(
+                conn, "api_key_audit_events",
+                _sqlite_transform_table_sql(
+                    row[0], "api_key_audit_events", make_not_null,
+                    extra_segments=segments))
+    else:
+        existing = {r[0] for r in conn.execute(text(
+            "SELECT conname FROM pg_constraint WHERE contype='c' "
+            "AND conrelid='api_key_audit_events'::regclass")).fetchall()}
+        if "ck_api_key_audit_chain" not in existing:
+            conn.execute(text(
+                "ALTER TABLE api_key_audit_events ADD CONSTRAINT "
+                f'"ck_api_key_audit_chain" CHECK ({clause})'))
+        for col in ("sequence", "prev_hash", "event_hash"):
+            conn.execute(text(
+                f"ALTER TABLE api_key_audit_events "
+                f"ALTER COLUMN {col} SET NOT NULL"))
+    # Sync the singleton head (present after create_all).
+    if insp.has_table("api_key_audit_chain_head"):
+        head = conn.execute(text(
+            "SELECT last_sequence, last_hash FROM "
+            "api_key_audit_chain_head WHERE id=1")).fetchone()
+        if head is None:
+            conn.execute(text(
+                "INSERT INTO api_key_audit_chain_head "
+                "(id, last_sequence, last_hash) VALUES (1, :s, :h)"),
+                {"s": tip_seq, "h": prev})
+        elif head[0] == 0 and head[1] == AUDIT_GENESIS_HASH and tip_seq:
+            # Fresh head table on a pre-chain database: anchor it to
+            # the just-backfilled/verified tip.
+            conn.execute(text(
+                "UPDATE api_key_audit_chain_head SET last_sequence=:s, "
+                "last_hash=:h WHERE id=1"), {"s": tip_seq, "h": prev})
+        elif head[0] != tip_seq or head[1] != prev:
+            raise RuntimeError(
+                "audit chain head disagrees with the event tip "
+                f"(head sequence {head[0]}, tip sequence {tip_seq}); "
+                "possible truncation/tampering — investigate and "
+                "restart (migration rolled back, nothing changed)")
+
+
 _RECONCILIATION_CHECKS = (
     ("ck_budget_reservations_reconciliation_reason",
      "reconciliation_reason_code IS NULL OR "
@@ -935,6 +1125,7 @@ def _migrate_txn(engine, conn, insp):
     # for alerts/usage/reservations relationships).
     _ensure_composite_tenant_fks(engine, conn, insp)
     _ensure_audit_checks(engine, conn, insp)
+    _ensure_audit_chain(engine, conn, insp)
     _ensure_reconciliation_metadata(engine, conn, insp)
 
 
