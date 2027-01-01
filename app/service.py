@@ -11,7 +11,8 @@ from sqlalchemy.exc import IntegrityError
 
 from .cost import calculate_cost
 from .pricing import PricingStore
-from .store import Alert, Budget, BudgetReservation, UsageLog, make_session_factory
+from .store import (RECONCILIATION_REASON_CODES, Alert, Budget,
+                    BudgetReservation, UsageLog, make_session_factory)
 import threading
 from .tokenizer import estimate_tokens
 
@@ -22,6 +23,37 @@ def _norm_id(value):
     become a distinct tenant/project/user from "acme" (and " * " is
     seen as the wildcard it is, never as a name)."""
     return value.strip() if isinstance(value, str) else value
+
+
+def _reconciliation_reason_code(reason="", reason_code=None):
+    """Resolve a bounded reason code; never persist free text.
+
+    An explicit reason_code must be one of RECONCILIATION_REASON_CODES
+    (invalid values raise). Legacy free-form `reason` text is only
+    honoured when it IS a known code; anything else (raw exception
+    messages, prompts, headers, secrets) maps to
+    unknown_provider_outcome and is neither stored nor returned."""
+    if reason_code is not None:
+        if reason_code not in RECONCILIATION_REASON_CODES:
+            raise ValueError(
+                "reason_code must be one of: "
+                + ", ".join(RECONCILIATION_REASON_CODES))
+        return reason_code
+    if reason in RECONCILIATION_REASON_CODES:
+        return reason
+    return "unknown_provider_outcome"
+
+
+def _reconciliation_metadata(r) -> dict:
+    at = r.reconciliation_required_at
+    if at is not None and at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)  # SQLite drops tzinfo
+    return {
+        "reconciliation_required_at": at.isoformat() if at else None,
+        "reconciliation_reason_code": r.reconciliation_reason_code,
+        "reconciliation_attempt_count":
+            r.reconciliation_attempt_count or 0,
+    }
 
 
 class BudgetExceededError(RuntimeError):
@@ -341,7 +373,8 @@ class CostTracker:
             return {"id": r.id, "tenant_id": tenant_id, "project_id": project_id, "user_id": user_id,
                     "amount_usd": str(est), "status": r.status,
                     "provider": provider, "model": model,
-                    "pricing_version": pricing_version}
+                    "pricing_version": pricing_version,
+                    **_reconciliation_metadata(r)}
 
     def release_reservation(self, reservation_id) -> dict:
         """reserved -> released only, row-locked (SELECT..FOR UPDATE on
@@ -357,22 +390,40 @@ class CostTracker:
             elif r.status != "released":
                 raise ValueError(
                     f"reservation is {r.status}; only a reserved hold can be released")
-            return {"id": r.id, "status": r.status, "amount_usd": str(r.amount_usd)}
+            return {"id": r.id, "status": r.status,
+                    "amount_usd": str(r.amount_usd),
+                    **_reconciliation_metadata(r)}
 
-    def mark_reconciliation_required(self, reservation_id, reason="") -> dict:
-        """Provider succeeded but usage is unknown: retain the hold (it
-        still counts against budgets) until settled with real usage.
-        Never release it as if the request were free."""
+    def mark_reconciliation_required(self, reservation_id, reason="",
+                                     reason_code=None) -> dict:
+        """Retain the hold (it still counts against budgets) until
+        settled with real usage. Never release it as if the request
+        were free.
+
+        Status + metadata commit in ONE transaction: the first
+        transition stamps reconciliation_required_at, every attempt
+        increments reconciliation_attempt_count, and the latest
+        bounded reason_code is kept (required_at stays the first
+        flag time). Repeated marks on an already-flagged hold are
+        safe and never release or corrupt it. Free-form reason text
+        is never persisted (see _reconciliation_reason_code)."""
+        code = _reconciliation_reason_code(reason, reason_code)
         with self._reserve_lock, self._sessions() as s:
             r = s.scalar(select(BudgetReservation).where(
                 BudgetReservation.id == reservation_id).with_for_update())
             if r is None: raise ValueError("reservation not found")
-            if r.status == "reserved":
-                r.status = "reconciliation_required"; s.commit()
-            elif r.status != "reconciliation_required":
+            if r.status not in ("reserved", "reconciliation_required"):
                 raise ValueError(f"reservation already {r.status}")
+            r.status = "reconciliation_required"
+            if r.reconciliation_required_at is None:
+                r.reconciliation_required_at = datetime.now(timezone.utc)
+            r.reconciliation_reason_code = code
+            r.reconciliation_attempt_count = (
+                r.reconciliation_attempt_count or 0) + 1
+            s.commit()
             return {"id": r.id, "status": r.status,
-                    "amount_usd": str(r.amount_usd), "reason": reason}
+                    "amount_usd": str(r.amount_usd), "reason": code,
+                    **_reconciliation_metadata(r)}
 
     # ---- stale reservation recovery (never auto-release) -----------------
     @staticmethod
@@ -388,7 +439,7 @@ class CostTracker:
                 "provider": r.provider, "model": r.model,
                 "pricing_version": r.pricing_version,
                 "created_at": created.isoformat() if created else None,
-                "age_seconds": age}
+                "age_seconds": age, **_reconciliation_metadata(r)}
 
     @staticmethod
     def _validate_stale_args(older_than_seconds, limit=None, offset=0):
@@ -445,13 +496,25 @@ class CostTracker:
                 .limit(batch_size)
                 .with_for_update(skip_locked=True)))
             ids = [r.id for r in rows]
+            snapshots = {r.id: self._reservation_dict(r, ref)
+                         for r in rows}
             flagged_ids = []
             if ids:
                 # Conditional transition: only rows still `reserved` move.
                 result = s.execute(update(BudgetReservation).where(
                     BudgetReservation.id.in_(ids),
                     BudgetReservation.status == "reserved")
-                    .values(status="reconciliation_required"))
+                    .values(
+                        status="reconciliation_required",
+                        reconciliation_required_at=func.coalesce(
+                            BudgetReservation.reconciliation_required_at,
+                            ref),
+                        reconciliation_reason_code=
+                            "unknown_provider_outcome",
+                        reconciliation_attempt_count=
+                            func.coalesce(
+                                BudgetReservation
+                                .reconciliation_attempt_count, 0) + 1))
                 if result.rowcount == len(ids):
                     flagged_ids = ids
                 else:  # some raced away; report only those that moved
@@ -462,10 +525,14 @@ class CostTracker:
             remaining = s.scalar(select(func.count(BudgetReservation.id)).where(
                 BudgetReservation.status == "reserved",
                 BudgetReservation.created_at <= cutoff)) or 0
-            stale = [self._reservation_dict(r, ref) for r in rows
-                     if r.id in set(flagged_ids)]
+            stale = [snapshots[rid] for rid in flagged_ids]
             for item in stale:
                 item["status"] = "reconciliation_required"
+                if not item["reconciliation_required_at"]:
+                    item["reconciliation_required_at"] = ref.isoformat()
+                item["reconciliation_reason_code"] = (
+                    "unknown_provider_outcome")
+                item["reconciliation_attempt_count"] += 1
             s.commit()  # whole batch: one transaction
         return {"flagged_ids": flagged_ids, "stale": stale,
                 "auto_released": 0, "batch_size": batch_size,
@@ -482,12 +549,15 @@ class CostTracker:
     def reconcile_reservation(self, reservation_id, action, provider=None,
                               model=None, input_tokens=None,
                               output_tokens=None, cached_input_tokens=0,
-                              reason="", confirm_not_billed=False) -> dict:
+                              reason="", confirm_not_billed=False,
+                              reason_code=None) -> dict:
         """Operator reconciliation of an unresolved hold.
 
         - action="settle": real provider usage is now known (required);
           settles at the pinned pricing version.
-        - action="mark_reconciliation_required": retain the hold.
+        - action="mark_reconciliation_required": retain the hold;
+          optional bounded reason_code is persisted (free-form
+          reason text never is).
         - action="release_confirmed_not_billed": manual release ONLY
           with confirm_not_billed=True and a reason (operator verified
           with the provider that nothing was charged). There is no
@@ -502,7 +572,8 @@ class CostTracker:
                 reservation_id, provider, model, input_tokens, output_tokens,
                 cached_input_tokens=cached_input_tokens)
         if action == "mark_reconciliation_required":
-            return self.mark_reconciliation_required(reservation_id, reason)
+            return self.mark_reconciliation_required(
+                reservation_id, reason, reason_code=reason_code)
         if action == "release_confirmed_not_billed":
             if confirm_not_billed is not True or not str(reason).strip():
                 raise ValueError(
@@ -518,7 +589,8 @@ class CostTracker:
                 elif r.status != "released":
                     raise ValueError(f"reservation already {r.status}")
                 return {"id": r.id, "status": r.status,
-                        "amount_usd": str(r.amount_usd), "reason": reason}
+                        "amount_usd": str(r.amount_usd), "reason": reason,
+                        **_reconciliation_metadata(r)}
         raise ValueError(f"unknown reconcile action: {action!r}")
 
     def settle_reservation(self, reservation_id, provider, model, input_tokens,
@@ -551,7 +623,9 @@ class CostTracker:
                         select(UsageLog).where(UsageLog.reservation_id == r.id))
                     if log is None: raise ValueError("settled reservation has no usage log")
                     result = self._log_dict(log)
-                    result["reservation"] = {"id": r.id, "status": "settled"}
+                    result["reservation"] = {
+                        "id": r.id, "status": "settled",
+                        **_reconciliation_metadata(r)}
                     return self._finish_log(result, log.actual_cost, estimated_cost)
                 if r.status not in ("reserved", "reconciliation_required"):
                     raise ValueError(f"reservation already {r.status}")
@@ -589,10 +663,17 @@ class CostTracker:
                     UsageLog.reservation_id == reservation_id))
                 if log is None: raise
                 result = self._log_dict(log)
-                result["reservation"] = {"id": reservation_id, "status": "settled"}
+                r = s.get(BudgetReservation, reservation_id)
+                result["reservation"] = {
+                    "id": reservation_id, "status": "settled",
+                    **(_reconciliation_metadata(r) if r else {
+                        "reconciliation_required_at": None,
+                        "reconciliation_reason_code": None,
+                        "reconciliation_attempt_count": 0})}
                 return self._finish_log(result, log.actual_cost, estimated_cost)
         result["alerts_triggered"] = alerts
-        result["reservation"] = {"id": reservation_id, "status": "settled"}
+        result["reservation"] = {"id": reservation_id, "status": "settled",
+                                 **_reconciliation_metadata(r)}
         return self._finish_log(result, actual, estimated_cost)
 
     def check_budget(self, project_id="default", user_id="default",

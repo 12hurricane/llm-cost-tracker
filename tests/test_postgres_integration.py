@@ -1162,3 +1162,99 @@ def test_pg_sdk_provider_failure_lifecycle(pg):
     assert status_of(rid) == "settled" and usage_count() == 3
     again = pg().settle_reservation(rid, "openai", "gpt-4o-mini", 100, 10)
     assert again["id"] == log["id"] and usage_count() == 3
+
+
+def test_pg_reconciliation_metadata_migration_and_lifecycle(pg):
+    """v0.9.2 on real PostgreSQL: predecessor table without the
+    metadata columns migrates (columns + CHECKs + NOT NULL attempt
+    count, historical rows preserved with unknown cause), then the
+    mark/repeat/settle lifecycle persists bounded codes only."""
+    engine = create_engine(URL)
+    with engine.begin() as c:
+        c.execute(text("DROP TABLE budget_reservations CASCADE"))
+        c.execute(text("""
+            CREATE TABLE budget_reservations (
+              id SERIAL PRIMARY KEY, tenant_id VARCHAR(100) NOT NULL,
+              project_id VARCHAR(100), user_id VARCHAR(100),
+              amount_usd NUMERIC(18,8), status VARCHAR(30),
+              provider VARCHAR(50), model VARCHAR(100),
+              pricing_version INTEGER, usage_log_id INTEGER,
+              created_at TIMESTAMPTZ DEFAULT now(),
+              settled_at TIMESTAMPTZ)"""))
+        c.execute(text("""
+            INSERT INTO budget_reservations
+              (tenant_id, project_id, user_id, amount_usd, status,
+               provider, model, pricing_version)
+            VALUES ('default','p','u',0.01,'reconciliation_required',
+                    'openai','gpt-4o-mini',1),
+                   ('default','p','u',0.01,'reserved',
+                    'openai','gpt-4o-mini',1)"""))
+    engine.dispose()
+    make_session_factory(URL)  # migration under advisory lock
+
+    def rows(sql, **params):
+        eng = create_engine(URL)
+        try:
+            with eng.connect() as c:
+                return c.execute(text(sql), params).all()
+        finally:
+            eng.dispose()
+
+    cols = {r[0]: r[1] for r in rows(
+        "SELECT column_name, is_nullable FROM information_schema.columns "
+        "WHERE table_name='budget_reservations'")}
+    assert cols["reconciliation_required_at"] == "YES"
+    assert cols["reconciliation_reason_code"] == "YES"
+    assert cols["reconciliation_attempt_count"] == "NO"
+    checks = {r[0] for r in rows(
+        "SELECT conname FROM pg_constraint WHERE contype='c' "
+        "AND conrelid='budget_reservations'::regclass")}
+    assert {"ck_budget_reservations_reconciliation_reason",
+            "ck_budget_reservations_reconciliation_attempts",
+            "ck_budget_reservations_reconciliation_metadata"} <= checks
+    hist = rows("SELECT status, reconciliation_required_at,"
+                " reconciliation_reason_code,"
+                " reconciliation_attempt_count FROM budget_reservations"
+                " ORDER BY id")
+    assert hist[0][0] == "reconciliation_required"
+    assert hist[0][1] is None and hist[0][2] is None and hist[0][3] == 0
+    # DB itself rejects an unbounded code.
+    eng = create_engine(URL)
+    with pytest.raises(Exception) as exc:
+        with eng.begin() as c:
+            c.execute(text(
+                "INSERT INTO budget_reservations (tenant_id, project_id,"
+                " user_id, amount_usd, status,"
+                " reconciliation_required_at,"
+                " reconciliation_reason_code,"
+                " reconciliation_attempt_count) VALUES ('default','p','u',"
+                " 0.01,'reconciliation_required',now(),'made_up',1)"))
+    assert "ck_budget_reservations_reconciliation_reason" in str(exc.value)
+    eng.dispose()
+
+    t = pg()
+    rid = rows("SELECT id FROM budget_reservations ORDER BY id")[1][0]
+    with pytest.raises(ValueError):
+        t.mark_reconciliation_required(rid, reason_code="made_up")
+    first = pg().mark_reconciliation_required(
+        rid, reason_code="provider_timeout")
+    assert first["reconciliation_attempt_count"] == 1
+    second = pg().mark_reconciliation_required(
+        rid, reason="raw secret text never stored")
+    assert second["reconciliation_required_at"] == \
+        first["reconciliation_required_at"]
+    assert second["reconciliation_reason_code"] == \
+        "unknown_provider_outcome"
+    assert second["reconciliation_attempt_count"] == 2
+    persisted = rows(
+        "SELECT status, reconciliation_reason_code,"
+        " reconciliation_attempt_count FROM budget_reservations"
+        " WHERE id=:i", i=rid)[0]
+    assert tuple(persisted) == ("reconciliation_required",
+                                "unknown_provider_outcome", 2)
+    log = pg().settle_reservation(rid, "openai", "gpt-4o-mini", 100, 10)
+    assert log["reservation"]["reconciliation_reason_code"] == \
+        "unknown_provider_outcome"
+    assert log["reservation"]["reconciliation_attempt_count"] == 2
+    assert rows("SELECT status FROM budget_reservations WHERE id=:i",
+                i=rid)[0][0] == "settled"

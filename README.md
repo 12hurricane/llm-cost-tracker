@@ -741,3 +741,37 @@ or corrupted row with any other key_id is returned as `[withheld]`.
   retained hold settles exactly once) is covered on real PostgreSQL
   with persisted-state assertions
   (`test_pg_sdk_provider_failure_lifecycle`), not only on SQLite.
+
+## v0.9.2 — persisted reconciliation metadata
+
+- Reservations now persist safe, structured reconciliation metadata:
+  `reconciliation_required_at` (first time the hold entered
+  `reconciliation_required`), `reconciliation_reason_code` (latest
+  bounded cause), and `reconciliation_attempt_count` (number of mark
+  attempts, including stale-sweep flagging).
+- Reason codes are a closed set — `provider_timeout`,
+  `connection_error`, `provider_server_error`,
+  `unknown_provider_outcome`, `settlement_failure`,
+  `reconciliation_update_failure` — enforced in the service and by
+  database CHECK constraints. Raw exception messages, request
+  bodies, prompts, provider responses, authorization headers, and
+  API keys are never stored as metadata; legacy free-form `reason`
+  text is honoured only when it is exactly a known code, otherwise
+  it maps to `unknown_provider_outcome` and is not returned.
+- The SDK classifies ambiguous failures into these codes (timeout /
+  connection / 5xx / unknown; unreadable usage → unknown outcome;
+  settlement-recording failure → `settlement_failure`). Classification
+  never affects release behaviour: generic statuses stay ambiguous.
+- Status and metadata commit in one transaction; repeated marks
+  preserve the first-flag timestamp, update the latest code, and
+  increment the count without releasing or corrupting the hold.
+  Metadata is preserved as history after settlement or
+  confirmed-not-billed release (never cleared).
+- Migration (SQLite + PostgreSQL, inside the existing single
+  migration transaction): existing reservations gain the columns
+  with `NULL` timestamp/reason and attempt count `0` — a historical
+  cause is never invented. Pre-existing violating rows fail the
+  migration closed with counts and roll back; fix and restart.
+- Exposed on stale-reservation listing/sweep, mark/reconcile
+  responses, and the settled reservation summary. The reconcile API
+  accepts an optional bounded `reason_code` (invalid → 400).

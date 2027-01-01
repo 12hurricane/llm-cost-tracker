@@ -40,7 +40,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.9.1", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.9.2", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -342,6 +342,9 @@ class ReconcileIn(BaseModel):
     output_tokens: int | None = Field(default=None, ge=0)
     cached_input_tokens: int = Field(default=0, ge=0)
     reason: str = ""
+    # Bounded code persisted for mark_reconciliation_required;
+    # free-form reason text is never stored as metadata.
+    reason_code: str | None = None
     confirm_not_billed: bool = False
 
 
@@ -369,7 +372,8 @@ def reconcile(reservation_id: int, body: ReconcileIn):
         reservation_id, body.action, provider=body.provider, model=body.model,
         input_tokens=body.input_tokens, output_tokens=body.output_tokens,
         cached_input_tokens=body.cached_input_tokens, reason=body.reason,
-        confirm_not_billed=body.confirm_not_billed))
+        confirm_not_billed=body.confirm_not_billed,
+        reason_code=body.reason_code))
 
 
 class ApiKeyIn(BaseModel):

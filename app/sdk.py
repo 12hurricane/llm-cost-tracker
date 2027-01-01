@@ -34,6 +34,32 @@ class ProviderOutcomeUnknownError(RuntimeError):
         self.original = original
 
 
+def reconciliation_reason_code(exc) -> str:
+    """Bounded metadata code for an ambiguous provider failure.
+
+    Classification only chooses the persisted reason_code; it never
+    affects release behaviour (generic statuses stay ambiguous).
+    Raw exception text is never persisted."""
+    if isinstance(exc, TimeoutError):
+        return "provider_timeout"
+    if isinstance(exc, ConnectionError):
+        return "connection_error"
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "timedout" in name:
+        return "provider_timeout"
+    if "connection" in name or "connect" in name:
+        return "connection_error"
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        if status == 408:
+            return "provider_timeout"
+        if status >= 500:
+            return "provider_server_error"
+    return "unknown_provider_outcome"
+
+
 def is_confirmed_rejection(exc) -> bool:
     """True only when `exc` proves the provider did not process/bill.
 
@@ -121,7 +147,7 @@ class TrackedClient:
             try:
                 self.tracker.mark_reconciliation_required(
                     reservation["id"],
-                    f"provider outcome unknown: {type(e).__name__}: {e}")
+                    reason_code=reconciliation_reason_code(e))
             except Exception:
                 # Hold stays `reserved` (stale recovery will flag it);
                 # still never released. Surface the ambiguity below.
@@ -137,7 +163,9 @@ class TrackedClient:
             usage = extract_usage(response)
         except Exception as e:
             # Provider succeeded and may have billed: do NOT release.
-            self.tracker.mark_reconciliation_required(reservation["id"], str(e))
+            self.tracker.mark_reconciliation_required(
+                reservation["id"],
+                reason_code="unknown_provider_outcome")
             raise UsageUnknownError(
                 f"Provider request succeeded but usage is unknown; reservation "
                 f"{reservation['id']} retained for reconciliation.",
@@ -152,7 +180,7 @@ class TrackedClient:
             # retain the hold so the spend cannot vanish from accounting.
             try:
                 self.tracker.mark_reconciliation_required(
-                    reservation["id"], f"settlement failed: {e}")
+                    reservation["id"], reason_code="settlement_failure")
             except Exception:
                 pass
             err = UsageUnknownError(

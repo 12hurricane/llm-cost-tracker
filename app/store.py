@@ -18,6 +18,19 @@ class Base(DeclarativeBase):
     pass
 
 
+# Bounded reconciliation reason codes (v0.9.2). Operators get a safe,
+# structured cause without persisting raw exception messages, prompts,
+# provider bodies, headers, or credential material.
+RECONCILIATION_REASON_CODES = (
+    "provider_timeout",
+    "connection_error",
+    "provider_server_error",
+    "unknown_provider_outcome",
+    "settlement_failure",
+    "reconciliation_update_failure",
+)
+
+
 class PricingVersionRow(Base):
     """Persisted pricing version. Rows are append-only: a price change is a
     new row, never an edit, so history survives restarts forever."""
@@ -114,6 +127,24 @@ class BudgetReservation(Base):
             ["tenant_id", "usage_log_id"],
             ["usage_logs.tenant_id", "usage_logs.id"],
             name="fk_budget_reservations_tenant_usage"),
+        CheckConstraint(
+            "reconciliation_reason_code IS NULL OR "
+            "reconciliation_reason_code IN ('provider_timeout',"
+            "'connection_error','provider_server_error',"
+            "'unknown_provider_outcome','settlement_failure',"
+            "'reconciliation_update_failure')",
+            name="ck_budget_reservations_reconciliation_reason"),
+        CheckConstraint(
+            "reconciliation_attempt_count IS NOT NULL AND "
+            "reconciliation_attempt_count >= 0",
+            name="ck_budget_reservations_reconciliation_attempts"),
+        CheckConstraint(
+            "(reconciliation_reason_code IS NULL OR "
+            "(reconciliation_required_at IS NOT NULL AND "
+            "reconciliation_attempt_count > 0)) AND "
+            "(reconciliation_required_at IS NULL OR "
+            "reconciliation_attempt_count > 0)",
+            name="ck_budget_reservations_reconciliation_metadata"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
@@ -127,6 +158,16 @@ class BudgetReservation(Base):
     usage_log_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # v0.9.2 reconciliation metadata. required_at is the FIRST time
+    # the hold entered reconciliation_required; reason_code is the
+    # latest bounded cause; attempt_count counts mark attempts.
+    # Preserved after settlement/confirmed release as history.
+    reconciliation_required_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+    reconciliation_reason_code: Mapped[str | None] = mapped_column(
+        String(40), nullable=True)
+    reconciliation_attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False)
 
 
 class Alert(Base):
@@ -246,7 +287,12 @@ _ADDED_COLUMNS = {
     "budgets": {"tenant_id": "VARCHAR(100) DEFAULT 'default' NOT NULL"},
     "budget_reservations": {"provider": "VARCHAR(50)", "model": "VARCHAR(100)",
                             "pricing_version": "INTEGER",
-                            "tenant_id": "VARCHAR(100) DEFAULT 'default' NOT NULL"},
+                            "tenant_id": "VARCHAR(100) DEFAULT 'default' NOT NULL",
+                            "reconciliation_required_at":
+                                "TIMESTAMP WITH TIME ZONE",
+                            "reconciliation_reason_code": "VARCHAR(40)",
+                            "reconciliation_attempt_count":
+                                "INTEGER DEFAULT 0 NOT NULL"},
     "alerts": {"period_start": "DATE",
                "tenant_id": "VARCHAR(100) DEFAULT 'default' NOT NULL"},
 }
@@ -725,6 +771,99 @@ def _ensure_audit_checks(engine, conn, insp):
                 f'ADD CONSTRAINT "{name}" CHECK ({clause})'))
 
 
+_RECONCILIATION_CHECKS = (
+    ("ck_budget_reservations_reconciliation_reason",
+     "reconciliation_reason_code IS NULL OR "
+     "reconciliation_reason_code IN ('provider_timeout',"
+     "'connection_error','provider_server_error',"
+     "'unknown_provider_outcome','settlement_failure',"
+     "'reconciliation_update_failure')"),
+    ("ck_budget_reservations_reconciliation_attempts",
+     "reconciliation_attempt_count IS NOT NULL AND "
+     "reconciliation_attempt_count >= 0"),
+    ("ck_budget_reservations_reconciliation_metadata",
+     "(reconciliation_reason_code IS NULL OR "
+     "(reconciliation_required_at IS NOT NULL AND "
+     "reconciliation_attempt_count > 0)) AND "
+     "(reconciliation_required_at IS NULL OR "
+     "reconciliation_attempt_count > 0)"),
+)
+
+def _ensure_reconciliation_metadata(engine, conn, insp):
+    """v0.9.2: add bounded reconciliation-metadata CHECKs (and the
+    attempt-count NOT NULL) to upgraded DBs; fresh DBs have them from
+    the model. Existing reservations keep NULL required_at/reason
+    (their original cause is unknown — never invented) and attempt
+    count 0. Pre-existing violating rows fail closed with counts and
+    roll the whole migration back."""
+    if not insp.has_table("budget_reservations"):
+        return
+    conn.execute(text(
+        "UPDATE budget_reservations "
+        "SET reconciliation_attempt_count=0 "
+        "WHERE reconciliation_attempt_count IS NULL"))
+    if engine.dialect.name == "sqlite":
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='budget_reservations'")).fetchone()
+        table_sql = row[0] or "" if row else ""
+        missing = [(n, c) for n, c in _RECONCILIATION_CHECKS
+                   if n not in table_sql]
+        info = conn.execute(text(
+            "PRAGMA table_info(budget_reservations)")).fetchall()
+        attempt = [r for r in info
+                   if r[1] == "reconciliation_attempt_count"]
+        attempt_nullable = bool(attempt and not attempt[0][3])
+    else:
+        existing = {r[0] for r in conn.execute(text(
+            "SELECT conname FROM pg_constraint WHERE contype='c' "
+            "AND conrelid='budget_reservations'::regclass")).fetchall()}
+        missing = [(n, c) for n, c in _RECONCILIATION_CHECKS
+                   if n not in existing]
+        attempt_nullable = False
+    violations = []
+    for name, clause in missing:
+        count = conn.execute(text(
+            f"SELECT COUNT(*) FROM budget_reservations "
+            f"WHERE NOT ({clause})")).scalar()
+        if count:
+            violations.append(
+                f"{name}: {count} violating reservation row(s)")
+    if violations:
+        raise RuntimeError(
+            "cannot add reconciliation metadata checks; fix these "
+            "rows and restart (migration rolled back, nothing "
+            "changed): " + "; ".join(violations))
+    if engine.dialect.name == "sqlite":
+        if not missing and not attempt_nullable:
+            return
+        def make_attempt_not_null(seg):
+            if _segment_column(seg) == "reconciliation_attempt_count":
+                if not re.search(r"(?i)\bDEFAULT\b", seg):
+                    seg = seg.rstrip() + " DEFAULT 0"
+                if not re.search(r"(?i)\bNOT\s+NULL\b", seg):
+                    seg = seg.rstrip() + " NOT NULL"
+            return seg
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='budget_reservations'")).fetchone()
+        segments = tuple(f'CONSTRAINT "{n}" CHECK ({c})'
+                         for n, c in missing)
+        _sqlite_rebuild_table(
+            conn, "budget_reservations",
+            _sqlite_transform_table_sql(
+                row[0], "budget_reservations", make_attempt_not_null,
+                extra_segments=segments))
+    else:
+        for name, clause in missing:
+            conn.execute(text(
+                f'ALTER TABLE budget_reservations '
+                f'ADD CONSTRAINT "{name}" CHECK ({clause})'))
+        conn.execute(text(
+            "ALTER TABLE budget_reservations "
+            "ALTER COLUMN reconciliation_attempt_count SET NOT NULL"))
+
+
 def _migrate_txn(engine, conn, insp):
     """Migration body; caller owns the transaction (and, for SQLite,
     the foreign_keys pragma dance around it)."""
@@ -796,6 +935,7 @@ def _migrate_txn(engine, conn, insp):
     # for alerts/usage/reservations relationships).
     _ensure_composite_tenant_fks(engine, conn, insp)
     _ensure_audit_checks(engine, conn, insp)
+    _ensure_reconciliation_metadata(engine, conn, insp)
 
 
 def _migrate(engine, create_all=False):
