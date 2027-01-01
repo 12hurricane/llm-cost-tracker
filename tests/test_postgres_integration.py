@@ -643,3 +643,36 @@ def test_pg_concurrent_set_budget_same_and_different(pg):
     from sqlalchemy.exc import IntegrityError
     with pytest.raises(IntegrityError):
         pg().set_budget("project", "same", "9", period="daily")
+
+
+def test_pg_api_key_lifecycle(pg, monkeypatch):
+    """v0.6 DB keys on PostgreSQL: create/auth/revoke/rotate, concurrent
+    rotation across independent engines — only one wins."""
+    from fastapi.testclient import TestClient
+    import app.main as main
+    from app import apikeys
+    for v in ("LLM_COST_TRACKER_API_KEY", "LLM_COST_TRACKER_ADMIN_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", json.dumps([
+        {"id": "ops", "role": "admin", "projects": ["*"],
+         "key_sha256": hashlib.sha256(b"ops-key").hexdigest()}]))
+    main.tracker = pg()
+    c = TestClient(main.app); admin = {"X-API-Key": "ops-key"}
+    r = c.post("/api-keys", json={"tenant_id": "acme", "principal_id": "alice",
+                                  "projects": ["p1"]}, headers=admin)
+    assert r.status_code == 201, r.text
+    k = r.json(); hdr = {"X-API-Key": k["api_key"]}
+    assert c.get("/models", headers=hdr).status_code == 200
+    assert c.get("/api-keys", headers=hdr).status_code == 403
+    # Concurrent rotation from independent engines/sessions.
+    trackers = [pg(), pg()]
+    results, errors = run_concurrent(
+        [lambda t=t: apikeys.rotate_api_key(t.session_factory, k["key_id"])
+         for t in trackers])
+    assert len([r for r in results if r]) == 1
+    assert len([e for e in errors if e]) == 1
+    assert c.get("/models", headers=hdr).status_code == 401  # old revoked
+    new_key = [r for r in results if r][0]["api_key"]
+    assert c.get("/models", headers={"X-API-Key": new_key}).status_code == 200
+    listed = c.get("/api-keys", headers=admin).json()
+    assert len(listed) == 2 and all("key_hash" not in x for x in listed)

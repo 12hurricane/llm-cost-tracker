@@ -1,0 +1,176 @@
+"""API-key lifecycle (v0.6): create/list/revoke/rotate/expire.
+
+Secrets are 256-bit random (secrets.token_urlsafe(32)); for such
+high-entropy values a plain SHA-256 hash is appropriate (unlike
+passwords, they cannot be brute-forced/dictionaried), and lookup by
+the public key_id + hmac.compare_digest avoids timing oracles.
+Revocation/rotation are single conditional UPDATEs, so concurrent
+operations cannot both succeed and a revoked key fails on the very
+next request (no auth cache)."""
+import hashlib, hmac, json, secrets
+from datetime import datetime, timezone
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
+import time
+
+from .auth import Principal
+from .store import ApiKey
+
+PREFIX = "lct_"
+
+class ApiKeyNotFound(LookupError): pass
+class ApiKeyConflict(RuntimeError): pass
+
+def _now(): return datetime.now(timezone.utc)
+def _aware(dt):
+    return dt if dt is None or dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+def _hash(secret): return hashlib.sha256(secret.encode()).hexdigest()
+
+def _validate(tenant_id, principal_id, role, projects, expires_at):
+    if role not in ("user", "admin"):
+        raise ValueError("role must be 'user' or 'admin'")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("tenant_id must be a non-empty string")
+    if not isinstance(principal_id, str) or not principal_id.strip():
+        raise ValueError("principal_id must be a non-empty string")
+    projects = list(projects or [])
+    if any(not isinstance(x, str) or not x.strip() for x in projects) or len(set(projects)) != len(projects):
+        raise ValueError("projects must be unique non-empty strings")
+    if role == "user":
+        if tenant_id == "*":
+            raise ValueError("user keys cannot have wildcard tenant '*'")
+        if "*" in projects:
+            raise ValueError("user keys cannot have wildcard project '*'; list explicit projects")
+    elif not projects:
+        projects = ["*"]
+    if expires_at is not None:
+        expires_at = _aware(expires_at)
+        if expires_at <= _now():
+            raise ValueError("expires_at must be in the future")
+    return tenant_id.strip(), principal_id.strip(), projects, expires_at
+
+def _meta(row):
+    return {"key_id": row.key_id, "tenant_id": row.tenant_id,
+            "principal_id": row.principal_id, "role": row.role,
+            "projects": json.loads(row.projects or "[]"),
+            "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
+            "expires_at": _aware(row.expires_at).isoformat() if row.expires_at else None,
+            "revoked_at": _aware(row.revoked_at).isoformat() if row.revoked_at else None,
+            "last_used_at": _aware(row.last_used_at).isoformat() if row.last_used_at else None,
+            "created_by": row.created_by,
+            "active": row.revoked_at is None and (row.expires_at is None or _aware(row.expires_at) > _now())}
+
+def _new_row(tenant_id, principal_id, role, projects, expires_at, created_by):
+    key_id = secrets.token_hex(8)
+    secret = secrets.token_urlsafe(32)
+    row = ApiKey(key_id=key_id, key_hash=_hash(secret), tenant_id=tenant_id,
+                 principal_id=principal_id, role=role,
+                 projects=json.dumps(projects), expires_at=expires_at,
+                 created_by=created_by or "admin")
+    return row, f"{PREFIX}{key_id}.{secret}"
+
+def create_api_key(sessions, tenant_id, principal_id, role="user",
+                   projects=(), expires_at=None, created_by="admin"):
+    tenant_id, principal_id, projects, expires_at = _validate(
+        tenant_id, principal_id, role, projects, expires_at)
+    row, plaintext = _new_row(tenant_id, principal_id, role, projects,
+                              expires_at, created_by)
+    with sessions() as s:
+        s.add(row); s.commit(); s.refresh(row)
+        out = _meta(row)
+    out["api_key"] = plaintext  # shown exactly once, never stored
+    return out
+
+def list_api_keys(sessions, tenant_id=None):
+    with sessions() as s:
+        q = select(ApiKey).order_by(ApiKey.id)
+        if tenant_id: q = q.where(ApiKey.tenant_id == tenant_id)
+        return [_meta(r) for r in s.scalars(q)]
+
+def _revoke_once(sessions, key_id):
+    """Idempotent: revoking an already-revoked key returns its metadata."""
+    with sessions() as s:
+        s.execute(update(ApiKey).where(ApiKey.key_id == key_id,
+                                       ApiKey.revoked_at.is_(None))
+                  .values(revoked_at=_now()))
+        s.commit()
+        row = s.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
+        if row is None: raise ApiKeyNotFound(key_id)
+        return _meta(row)
+
+def _rotate_once(sessions, key_id, created_by="admin"):
+    """Atomically revoke old + issue replacement (same tenant/principal/
+    role/projects/expiry). The conditional UPDATE is the claim: a
+    concurrent rotation/revocation makes rowcount 0 -> conflict, and
+    any failure rolls the revocation back. No overlap window."""
+    with sessions() as s:
+        old = s.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
+        if old is None: raise ApiKeyNotFound(key_id)
+        if old.expires_at is not None and _aware(old.expires_at) <= _now():
+            raise ApiKeyConflict("cannot rotate an expired key; create a new key")
+        claimed = s.execute(update(ApiKey).where(
+            ApiKey.key_id == key_id, ApiKey.revoked_at.is_(None))
+            .values(revoked_at=_now())).rowcount
+        if claimed != 1:
+            s.rollback()
+            raise ApiKeyConflict("key is already revoked (or was just rotated/revoked)")
+        row, plaintext = _new_row(old.tenant_id, old.principal_id, old.role,
+                                  json.loads(old.projects or "[]"),
+                                  _aware(old.expires_at), created_by)
+        s.add(row); s.commit(); s.refresh(row)
+        out = _meta(row)
+    out["api_key"] = plaintext
+    out["rotated_from"] = key_id
+    return out
+
+def has_active_api_key(sessions):
+    with sessions() as s:
+        rows = s.scalars(select(ApiKey).where(ApiKey.revoked_at.is_(None))).all()
+        return any(r.expires_at is None or _aware(r.expires_at) > _now() for r in rows)
+
+def principal_for_db_key(sessions, presented):
+    """Principal for a presented DB key, None if it is not a DB key at
+    all (caller falls back to env keys), False if it looks like a DB
+    key but is unknown/revoked/expired/wrong-secret (fail, no fallback)."""
+    if not presented or not presented.startswith(PREFIX):
+        return None
+    key_id, dot, secret = presented[len(PREFIX):].partition(".")
+    if not dot or not key_id or not secret:
+        return False
+    with sessions() as s:
+        row = s.scalar(select(ApiKey).where(ApiKey.key_id == key_id))
+        if row is None or not hmac.compare_digest(_hash(secret), row.key_hash):
+            return False
+        if row.revoked_at is not None:
+            return False
+        if row.expires_at is not None and _aware(row.expires_at) <= _now():
+            return False
+        if row.role not in ("user", "admin"):  # defence in depth vs CHECK
+            return False
+        now = _now()
+        if row.last_used_at is None or (now - _aware(row.last_used_at)).total_seconds() > 60:
+            s.execute(update(ApiKey).where(ApiKey.id == row.id)
+                      .values(last_used_at=now)); s.commit()
+        return Principal(row.principal_id, row.role,
+                         tuple(json.loads(row.projects or "[]")),
+                         "*" if row.role == "admin" else row.tenant_id)
+
+
+def _retry_locked(fn):
+    """SQLite serialises writers; a concurrent claim may surface as
+    'database is locked' instead of rowcount 0. Bounded retry lets the
+    conditional UPDATE decide the winner deterministically."""
+    for attempt in range(10):
+        try:
+            return fn()
+        except OperationalError as e:
+            if "locked" not in str(e).lower() or attempt == 9:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+def revoke_api_key(sessions, key_id):
+    return _retry_locked(lambda: _revoke_once(sessions, key_id))
+
+def rotate_api_key(sessions, key_id, created_by="admin"):
+    return _retry_locked(lambda: _rotate_once(sessions, key_id, created_by))

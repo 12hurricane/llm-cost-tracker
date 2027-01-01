@@ -7,8 +7,8 @@ import threading
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import (Boolean, Date, DateTime, Integer, Numeric, String,
-                        UniqueConstraint, create_engine, event, inspect, text)
+from sqlalchemy import (Boolean, CheckConstraint, Date, DateTime, Integer, Numeric, String,
+                        Text, UniqueConstraint, create_engine, event, inspect, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -117,6 +117,34 @@ class Alert(Base):
     spent_usd: Mapped[Decimal] = mapped_column(Numeric(18, 8))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ApiKey(Base):
+    """DB-backed API key (v0.6). Only the SHA-256 hash of a high-entropy
+    random secret is stored; plaintext is returned once at creation.
+    key_id is the public lookup identifier embedded in the presented
+    key (lct_<key_id>.<secret>), so auth is one indexed lookup + a
+    constant-time hash comparison. The row is the authority for
+    tenant/role/projects — never client-supplied values."""
+    __tablename__ = "api_keys"
+    __table_args__ = (
+        CheckConstraint("role IN ('user','admin')", name="ck_api_keys_role"),
+        CheckConstraint("length(tenant_id) > 0", name="ck_api_keys_tenant"),
+        CheckConstraint("length(principal_id) > 0", name="ck_api_keys_principal"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), index=True)
+    principal_id: Mapped[str] = mapped_column(String(100), index=True)
+    role: Mapped[str] = mapped_column(String(10))
+    projects: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(100), default="admin")
 
 
 # Columns added after the first release; create_all does not alter existing

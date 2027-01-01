@@ -20,8 +20,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from .pricing import UnknownModelError
-from .auth import AuthConfigError, principal_for_key, validate_auth_config
+from .auth import AuthConfigError, configured, principal_for_key, validate_auth_config
 from .service import BudgetExceededError, CostTracker
+from . import apikeys as _apikeys
+from datetime import datetime
 
 @asynccontextmanager
 async def _lifespan(app):
@@ -36,11 +38,27 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.5.5", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.6.0", lifespan=_lifespan)
 tracker = CostTracker()
 
 
 def _principal(x_api_key: str | None = Header(default=None)):
+    # DB-backed keys (v0.6, lct_...) are authoritative for their
+    # tenant/role/projects and checked fresh every request, so
+    # revocation/expiry take effect immediately. A malformed/revoked/
+    # expired DB key never falls back to env keys.
+    db_principal = _apikeys.principal_for_db_key(tracker.session_factory, x_api_key)
+    if db_principal is False:
+        raise HTTPException(401, "missing or invalid X-API-Key")
+    if db_principal is not None:
+        # Still validate env config if present: invalid env config
+        # fails closed rather than being bypassed by a DB key.
+        if configured():  # absent env is fine once DB keys exist
+            try:
+                validate_auth_config()
+            except AuthConfigError as e:
+                raise HTTPException(503, f"invalid auth configuration: {e}")
+        return db_principal
     try:
         principal = principal_for_key(x_api_key)
     except AuthConfigError as e:
@@ -143,6 +161,8 @@ def ready():
     try:
         mode = validate_auth_config()
     except AuthConfigError as e:
+        if _apikeys.has_active_api_key(tracker.session_factory):
+            return {"status": "ready", "auth_mode": "database"}
         raise HTTPException(503, f"not ready: invalid auth configuration: {e}")
     return {"status": "ready", "auth_mode": mode}
 
@@ -280,3 +300,44 @@ def reconcile(reservation_id: int, body: ReconcileIn):
         input_tokens=body.input_tokens, output_tokens=body.output_tokens,
         cached_input_tokens=body.cached_input_tokens, reason=body.reason,
         confirm_not_billed=body.confirm_not_billed))
+
+
+class ApiKeyIn(BaseModel):
+    tenant_id: str
+    principal_id: str
+    role: str = "user"
+    projects: list[str] = []
+    expires_at: datetime | None = None
+
+@app.post("/api-keys", status_code=201)
+def create_api_key(body: ApiKeyIn, principal=Depends(require_admin)):
+    """Admin only. Plaintext secret returned exactly once."""
+    try:
+        return _apikeys.create_api_key(
+            tracker.session_factory, body.tenant_id, body.principal_id,
+            body.role, body.projects, body.expires_at, created_by=principal.id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+@app.get("/api-keys", dependencies=[Depends(require_admin)])
+def list_api_keys(tenant_id: str | None = None):
+    """Admin only. Metadata only — never secret or hash."""
+    return _apikeys.list_api_keys(tracker.session_factory, tenant_id)
+
+@app.post("/api-keys/{key_id}/revoke")
+def revoke_api_key(key_id: str, principal=Depends(require_admin)):
+    try:
+        return _apikeys.revoke_api_key(tracker.session_factory, key_id)
+    except _apikeys.ApiKeyNotFound:
+        raise HTTPException(404, "unknown key_id")
+
+@app.post("/api-keys/{key_id}/rotate", status_code=201)
+def rotate_api_key(key_id: str, principal=Depends(require_admin)):
+    """Atomically revoke old key and issue replacement (secret once)."""
+    try:
+        return _apikeys.rotate_api_key(tracker.session_factory, key_id,
+                                       created_by=principal.id)
+    except _apikeys.ApiKeyNotFound:
+        raise HTTPException(404, "unknown key_id")
+    except _apikeys.ApiKeyConflict as e:
+        raise HTTPException(409, str(e))

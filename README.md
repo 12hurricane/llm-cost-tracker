@@ -434,3 +434,38 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: env-configured principals (no DB
   membership tables / key rotation), no composite tenant foreign
   keys, MCP trusted local stdio only.
+
+## v0.6.0 — DB-backed API key lifecycle
+
+- **Create/list/revoke/rotate/expire** via admin-only endpoints:
+  `POST /api-keys` (201, plaintext secret returned **exactly once**),
+  `GET /api-keys[?tenant_id=]` (metadata only — never secret or hash),
+  `POST /api-keys/{key_id}/revoke` (idempotent), and
+  `POST /api-keys/{key_id}/rotate` (201; atomically revokes the old key
+  and issues a replacement with the same tenant/principal/role/
+  projects/expiry — no overlap window; rotating a revoked/expired key
+  is 409). Ordinary users get 403 on all key management.
+- **Format/storage**: presented key is `lct_<key_id>.<secret>` where
+  `key_id` is a public lookup id and the secret is 256-bit random.
+  Only its SHA-256 hash is stored (appropriate for high-entropy random
+  secrets, unlike passwords); auth is one indexed lookup plus
+  `hmac.compare_digest`. The DB row is the authority for
+  tenant/role/projects — client-supplied values are never trusted.
+  User keys reject wildcard tenant/project; roles are strictly
+  `user|admin` (also DB CHECK constraints). `last_used_at` is tracked.
+- **Revocation is immediate**: DB keys are checked fresh on every
+  request (no auth cache), so a revoked/expired key fails on the next
+  request and never falls back to env keys. Revoke/rotate use a single
+  conditional UPDATE as the claim, so concurrent rotations have exactly
+  one winner (verified on SQLite file DB and PostgreSQL with
+  independent engines).
+- **Bootstrap/compatibility**: env principals/legacy keys keep working
+  (an env admin creates the first DB keys); once active DB keys exist,
+  env config may be removed — DB keys still authenticate and `/ready`
+  reports `auth_mode: "database"`. Invalid env config, when present,
+  still fails closed. Migration is additive (`api_keys` table via
+  `create_all` under the existing migration lock); existing data is
+  untouched.
+- Honest limits: no DB principal/membership tables beyond the key rows
+  themselves, no rate limiting, MCP remains trusted local stdio only
+  and is not protected by REST/DB-key auth — do not network-expose it.

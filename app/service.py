@@ -70,6 +70,10 @@ class CostTracker:
         self.pricing = pricing or PricingStore(session_factory=self._sessions)
         self._reserve_lock = threading.Lock()  # serialises reserve check+insert; Postgres also row-locks budgets
 
+    @property
+    def session_factory(self):
+        return self._sessions
+
     # ---- R1: estimation -------------------------------------------------
     def estimate(self, provider, model, prompt="", expected_output_tokens=0,
                  input_tokens=None) -> dict:
