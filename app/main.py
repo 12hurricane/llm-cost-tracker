@@ -40,7 +40,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.9.4", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.9.5", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -449,6 +449,15 @@ def list_api_key_audit_events(request: Request, tenant_id: str | None = None,
                                           key_id, event_type, limit)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+@app.get("/api-keys/audit-events/verify")
+def verify_api_key_audit_chain(request: Request,
+                               principal=Depends(require_admin)):
+    """Admin only: recompute the audit hash chain (v0.9.5) and
+    compare with the pinned head. Anchor head_hash externally to
+    detect a full-chain rewrite by a privileged DB operator."""
+    _admin_op(request, principal, "admin_read")
+    return _apikeys.verify_audit_chain(tracker.session_factory)
 
 @app.post("/api-keys/emergency-revoke-admins")
 def emergency_revoke_admins(request: Request,
