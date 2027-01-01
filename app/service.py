@@ -74,7 +74,9 @@ class CostTracker:
         budget enforcement happens pre-request via reserve_budget/SDK, a
         direct log records spend that already happened. With an
         idempotency_key, a retry returns the original log, never a copy."""
-        validate_tokens(input_tokens, output_tokens, cached_input_tokens)
+        validate_tokens(input_tokens, output_tokens, cached_input_tokens,
+                        *( () if estimated_input_tokens is None
+                           else (estimated_input_tokens,)))
         if estimated_cost is not None:
             estimated_cost = validate_money(estimated_cost, "estimated_cost")
         price = self.pricing.current(provider, model)
@@ -105,7 +107,11 @@ class CostTracker:
                 result = self._log_dict(row)
                 s.commit()  # usage log + alerts: one transaction
         except IntegrityError:
-            # Concurrent retry with the same key won; return its log.
+            # Concurrent retry with the same key won; return its log —
+            # but only if it is the same payload. A raced key reused for
+            # different usage is a conflict, exactly as sequentially.
+            if idempotency_key is None:
+                raise
             with self._sessions() as s:
                 existing = s.scalar(select(UsageLog).where(
                     UsageLog.project_id == project_id,
@@ -113,6 +119,9 @@ class CostTracker:
                     UsageLog.idempotency_key == idempotency_key))
                 if existing is None:
                     raise
+                self._check_idempotent_payload(
+                    existing, provider, model, input_tokens, output_tokens,
+                    cached_input_tokens)
                 return self._finish_log(self._log_dict(existing),
                                         existing.actual_cost, estimated_cost)
         result["alerts_triggered"] = alerts
@@ -288,6 +297,13 @@ class CostTracker:
         original log and records nothing new; the unique
         usage_logs.reservation_id constraint enforces this in the DB too.
         Actual cost uses the pricing version pinned at reserve time."""
+        # Same strict validation as log_usage: bools/floats/negative or
+        # non-finite values must not slip in via the settlement path.
+        validate_tokens(input_tokens, output_tokens, cached_input_tokens,
+                        *( () if estimated_input_tokens is None
+                           else (estimated_input_tokens,)))
+        if estimated_cost is not None:
+            estimated_cost = validate_money(estimated_cost, "estimated_cost")
         try:
             with self._reserve_lock, self._sessions() as s:
                 r = s.scalar(select(BudgetReservation).where(

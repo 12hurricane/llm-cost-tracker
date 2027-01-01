@@ -124,7 +124,13 @@ Accounting-correctness fixes from technical review:
 - **Release row-lock**: `release_reservation` uses `SELECT … FOR UPDATE`
   and only allows `reserved → released`.
 - **Scoped idempotency**: keys are unique per `(project_id, user_id, key)`;
-  reusing a scoped key with a different payload is a conflict.
+  reusing a scoped key with a different payload is a conflict — including
+  when the reuse races the original insert. Upgrading a pre-v0.2 database
+  removes the old *global* `idempotency_key` unique constraint (SQLite
+  table rebuild / PostgreSQL `DROP CONSTRAINT`), not just its index.
+- **Settlement validation**: `settle_reservation` enforces the same strict
+  token/money validation as usage ingestion (no bools, floats, negative or
+  non-finite values).
 - Honest limit: a hard limit caps *reserved/estimated* spend pre-request;
   actual output can exceed the estimate, so reserve with a conservative
   `expected_output_tokens`. No auth yet — do not expose publicly.

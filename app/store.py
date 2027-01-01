@@ -118,6 +118,76 @@ _ADDED_COLUMNS = {
 }
 
 
+def _drop_legacy_global_idempotency(engine, conn, insp):
+    """Remove the pre-v0.2 GLOBAL unique on idempotency_key alone.
+
+    It came from ``unique=True`` on the column, so it is a table
+    constraint (SQLite auto-index / PostgreSQL *_key constraint), not
+    the named index earlier migrations dropped — dropping that index
+    left the constraint in place and scoped keys still collided across
+    projects on upgraded databases.
+    """
+    if engine.dialect.name == "sqlite":
+        legacy, rebuild = [], False
+        for row in conn.execute(text("PRAGMA index_list(usage_logs)")).fetchall():
+            name, unique, origin = row[1], row[2], row[3]
+            if not unique:
+                continue
+            cols = [r[2] for r in conn.execute(
+                text(f'PRAGMA index_info("{name}")')).fetchall()]
+            if cols == ["idempotency_key"]:
+                legacy.append(name)
+                rebuild = rebuild or origin == "u"  # constraint-backed
+        if not legacy:
+            return
+        if not rebuild:  # plain CREATE UNIQUE INDEX: droppable
+            for name in legacy:
+                conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+            return
+        # SQLite cannot drop a constraint: rebuild the table without it,
+        # preserving columns/defaults/data and every other index; the
+        # caller re-adds reservation + scoped-idempotency unique indexes.
+        info = conn.execute(text("PRAGMA table_info(usage_logs)")).fetchall()
+        pk_cols = [r[1] for r in info if r[5]]
+        defs = []
+        for _cid, name, ctype, notnull, default, pk in info:
+            d = f'"{name}" {ctype or "TEXT"}'
+            if pk and len(pk_cols) == 1:
+                d += " PRIMARY KEY"
+            if notnull:
+                d += " NOT NULL"
+            if default is not None:
+                d += f" DEFAULT {default}"
+            defs.append(d)
+        if len(pk_cols) > 1:
+            defs.append("PRIMARY KEY (" + ", ".join(f'"{c}"' for c in pk_cols) + ")")
+        keep_indexes = [sql for name, sql in conn.execute(text(
+            "SELECT name, sql FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='usage_logs' AND sql IS NOT NULL")).fetchall()
+            if name not in legacy]
+        col_list = ", ".join(f'"{r[1]}"' for r in info)
+        conn.execute(text(
+            f"CREATE TABLE usage_logs_new ({', '.join(defs)})"))
+        conn.execute(text(
+            f"INSERT INTO usage_logs_new ({col_list}) "
+            f"SELECT {col_list} FROM usage_logs"))
+        conn.execute(text("DROP TABLE usage_logs"))
+        conn.execute(text("ALTER TABLE usage_logs_new RENAME TO usage_logs"))
+        for sql in keep_indexes:
+            conn.execute(text(sql))
+    else:  # PostgreSQL etc.: drop the constraint / index by name
+        constraints = insp.get_unique_constraints("usage_logs")
+        constraint_names = {c["name"] for c in constraints}
+        for c in constraints:
+            if c["column_names"] == ["idempotency_key"] and c["name"]:
+                conn.execute(text(
+                    f'ALTER TABLE usage_logs DROP CONSTRAINT "{c["name"]}"'))
+        for idx in insp.get_indexes("usage_logs"):
+            if (idx["unique"] and idx["column_names"] == ["idempotency_key"]
+                    and idx["name"] not in constraint_names):
+                conn.execute(text(f'DROP INDEX IF EXISTS "{idx["name"]}"'))
+
+
 def _migrate(engine):
     insp = inspect(engine)
     with engine.begin() as conn:
@@ -134,8 +204,9 @@ def _migrate(engine):
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_reservation_id "
                 "ON usage_logs (reservation_id)"))
-            # v0.2: idempotency scoped to caller; drop the old global index.
-            conn.execute(text("DROP INDEX IF EXISTS uq_usage_logs_idempotency_key"))
+            # v0.2: idempotency scoped to caller; remove the old global
+            # unique constraint/index (not just the named index).
+            _drop_legacy_global_idempotency(engine, conn, insp)
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_scoped_idempotency "
                 "ON usage_logs (project_id, user_id, idempotency_key)"))
