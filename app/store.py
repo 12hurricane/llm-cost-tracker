@@ -525,6 +525,23 @@ def _migrate(engine):
                     raise RuntimeError(
                         "SQLite migration connection is in AUTOCOMMIT; "
                         "refusing to migrate without atomicity")
+                # v0.5.5: isolation_level alone does not prove a real
+                # transaction. Python sqlite3 legacy transaction
+                # control implicitly BEGINs only before DML, not DDL,
+                # and SQLAlchemy's pysqlite dialect defers to it — so
+                # on a genuinely old schema the first
+                # ALTER TABLE ADD COLUMN executed with
+                # dbapi.in_transaction == False and survived rollback
+                # (reproduced). Start the DBAPI transaction explicitly
+                # (IMMEDIATE takes the write lock up front) before any
+                # migration DDL; SQLAlchemy commit/rollback then act
+                # on this same real transaction.
+                if not dbapi.in_transaction:
+                    txn.exec_driver_sql("BEGIN IMMEDIATE")
+                if not dbapi.in_transaction:
+                    raise RuntimeError(
+                        "SQLite migration transaction did not start; "
+                        "refusing to run DDL outside a transaction")
                 before = {tuple(r) for r in txn.execute(
                     text("PRAGMA foreign_key_check")).fetchall()}
                 _migrate_txn(engine, txn, insp)

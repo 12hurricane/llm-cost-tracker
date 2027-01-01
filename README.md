@@ -406,3 +406,31 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: env-configured principals (no DB
   membership tables / key rotation), no composite tenant foreign
   keys, MCP trusted local stdio only.
+
+## v0.5.5 — SQLite DDL atomicity (explicit BEGIN)
+
+- **Reproduced defect**: v0.5.4 restored a transactional isolation
+  level, but Python sqlite3 legacy transaction control implicitly
+  BEGINs only before DML, not DDL — and SQLAlchemy's pysqlite dialect
+  defers to it. On a genuinely old schema (missing the added
+  columns), the first `ALTER TABLE ADD COLUMN` ran with
+  `dbapi.in_transaction == False` and survived rollback. The v0.5.4
+  test missed this because its predecessor already had the tenant
+  columns, so migration began with an UPDATE.
+- **Fix**: `_migrate` now issues explicit `BEGIN IMMEDIATE` inside
+  the SQLAlchemy transaction (after `foreign_keys=OFF`, before any
+  migration DDL) and verifies `dbapi.in_transaction` is true,
+  failing closed otherwise. All migration DDL/DML and
+  `foreign_key_check` run in that one real transaction;
+  `foreign_keys=ON` is restored (verified) after commit/rollback.
+  PostgreSQL path unchanged.
+- **Regression tests** (`tests/test_v055_sqlite_ddl_atomicity.py`):
+  predecessor schema missing all added columns; failure injected
+  immediately after the 1st and after the 4th successful
+  `ALTER TABLE ADD COLUMN` must restore the exact original schema
+  (sqlite_master, table_info, index_list/index_info,
+  foreign_key_list) and data; retry then succeeds, is idempotent,
+  backfills tenant, and FK enforcement/`ON DELETE CASCADE` still work.
+- Honest limits unchanged: env-configured principals (no DB
+  membership tables / key rotation), no composite tenant foreign
+  keys, MCP trusted local stdio only.
