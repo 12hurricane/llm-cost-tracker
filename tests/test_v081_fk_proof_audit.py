@@ -89,8 +89,10 @@ def test_upgraded_audit_table_gains_identity_checks(tmp_path):
                        ).fetchall() == [("ops",)]  # row preserved
     with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint"):
         con.execute("INSERT INTO api_key_audit_events (event_type,key_id,"
-                    "tenant_id,principal_id,role,actor_id,detail) VALUES "
-                    "('created','x','acme','alice','superuser','ops','{}')")
+                    "tenant_id,principal_id,role,actor_id,detail,"
+                    "sequence,prev_hash,event_hash) VALUES "
+                    "('created','x','acme','alice','superuser','ops','{}',"
+                    "99,printf('%064d',0),printf('%064d',1))")
     con.rollback(); con.close()
 
 def test_violating_audit_predecessor_fails_closed_then_retry(tmp_path):
