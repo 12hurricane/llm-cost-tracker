@@ -37,11 +37,12 @@ class UsageLog(Base):
     __tablename__ = "usage_logs"
     # Idempotency keys are scoped to the caller: two projects may reuse
     # the same key without colliding (NULL keys stay distinct).
-    __table_args__ = (UniqueConstraint("project_id", "user_id", "idempotency_key",
+    __table_args__ = (UniqueConstraint("tenant_id", "project_id", "user_id", "idempotency_key",
                                        name="uq_usage_logs_scoped_idempotency"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(String(50), index=True)
     model: Mapped[str] = mapped_column(String(100), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     project_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     user_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     # Actual, provider-reported usage (source of truth)
@@ -65,6 +66,7 @@ class UsageLog(Base):
 class Budget(Base):
     __tablename__ = "budgets"
     id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     scope: Mapped[str] = mapped_column(String(20))          # "project" | "user"
     scope_id: Mapped[str] = mapped_column(String(100), index=True)
     period: Mapped[str] = mapped_column(String(20), default="monthly")  # daily|monthly
@@ -81,6 +83,7 @@ class BudgetReservation(Base):
     """
     __tablename__ = "budget_reservations"
     id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     project_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     user_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     amount_usd: Mapped[Decimal] = mapped_column(Numeric(18, 8))
@@ -97,9 +100,10 @@ class Alert(Base):
     __tablename__ = "alerts"
     # One alert per budget + period + threshold: monthly alerts reset
     # each period, and concurrent settlements cannot duplicate them.
-    __table_args__ = (UniqueConstraint("budget_id", "period_start", "threshold_pct",
+    __table_args__ = (UniqueConstraint("tenant_id", "budget_id", "period_start", "threshold_pct",
                                        name="uq_alerts_budget_period_threshold"),)
     id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     budget_id: Mapped[int] = mapped_column(Integer, index=True)
     period_start: Mapped[date] = mapped_column(Date, default=date.today, index=True)
     threshold_pct: Mapped[int] = mapped_column(Integer)     # 50 | 80 | 100
@@ -111,10 +115,14 @@ class Alert(Base):
 # Columns added after the first release; create_all does not alter existing
 # tables, so add them in place for databases created by the MVP.
 _ADDED_COLUMNS = {
-    "usage_logs": {"reservation_id": "INTEGER", "idempotency_key": "VARCHAR(200)"},
+    "usage_logs": {"reservation_id": "INTEGER", "idempotency_key": "VARCHAR(200)",
+                   "tenant_id": "VARCHAR(100) DEFAULT 'default'"},
+    "budgets": {"tenant_id": "VARCHAR(100) DEFAULT 'default'"},
     "budget_reservations": {"provider": "VARCHAR(50)", "model": "VARCHAR(100)",
-                            "pricing_version": "INTEGER"},
-    "alerts": {"period_start": "DATE"},
+                            "pricing_version": "INTEGER",
+                            "tenant_id": "VARCHAR(100) DEFAULT 'default'"},
+    "alerts": {"period_start": "DATE",
+               "tenant_id": "VARCHAR(100) DEFAULT 'default'"},
 }
 
 
@@ -188,6 +196,29 @@ def _drop_legacy_global_idempotency(engine, conn, insp):
                 conn.execute(text(f'DROP INDEX IF EXISTS "{idx["name"]}"'))
 
 
+def _drop_plain_index(engine, conn, table, name):
+    """Drop the pre-tenant unique index/constraint of this name.
+    Fresh DBs get the tenant-scoped constraint from create_all under
+    the same name — that one must be kept (PostgreSQL refuses to drop
+    its backing index anyway)."""
+    if engine.dialect.name == "sqlite":
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=:n"),
+            {"n": name}).fetchone()
+        if row and row[0] and "tenant_id" not in row[0]:
+            conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+    else:
+        row = conn.execute(text(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conname=:n"), {"n": name}).fetchone()
+        if row:
+            if "tenant_id" not in row[0]:
+                conn.execute(text(
+                    f'ALTER TABLE {table} DROP CONSTRAINT "{name}"'))
+        else:
+            conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+
+
 def _migrate(engine):
     insp = inspect(engine)
     with engine.begin() as conn:
@@ -207,15 +238,26 @@ def _migrate(engine):
             # v0.2: idempotency scoped to caller; remove the old global
             # unique constraint/index (not just the named index).
             _drop_legacy_global_idempotency(engine, conn, insp)
+            # v0.5 tenant isolation: pre-existing rows belong to the
+            # "default" tenant; idempotency scope gains tenant_id so two
+            # tenants may reuse project/user/key without colliding.
             conn.execute(text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_scoped_idempotency "
-                "ON usage_logs (project_id, user_id, idempotency_key)"))
+                "UPDATE usage_logs SET tenant_id='default' "
+                "WHERE tenant_id IS NULL"))
+            _drop_plain_index(engine, conn, "usage_logs", "uq_usage_logs_scoped_idempotency")
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_tenant_idempotency "
+                "ON usage_logs (tenant_id, project_id, user_id, idempotency_key)"))
         if engine.dialect.name == "postgresql" and insp.has_table("budget_reservations"):
             # status was VARCHAR(20) but 'reconciliation_required' needs 23;
             # SQLite ignored the length, PostgreSQL rejects the update.
             conn.execute(text(
                 "ALTER TABLE budget_reservations "
                 "ALTER COLUMN status TYPE VARCHAR(30)"))
+        for _t in ("budgets", "budget_reservations", "alerts"):
+            if insp.has_table(_t):
+                conn.execute(text(
+                    f"UPDATE {_t} SET tenant_id='default' WHERE tenant_id IS NULL"))
         if insp.has_table("alerts"):
             # Backfill period_start from created_at, dedupe, then enforce.
             rows = conn.execute(text(
@@ -231,9 +273,10 @@ def _migrate(engine):
                 if key in seen:
                     conn.execute(text("DELETE FROM alerts WHERE id=:i"), {"i": rid})
                 seen.add(key)
+            _drop_plain_index(engine, conn, "alerts", "uq_alerts_budget_period_threshold")
             conn.execute(text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_budget_period_threshold "
-                "ON alerts (budget_id, period_start, threshold_pct)"))
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_tenant_budget_period_threshold "
+                "ON alerts (tenant_id, budget_id, period_start, threshold_pct)"))
 
 
 def make_session_factory(database_url: str | None = None):

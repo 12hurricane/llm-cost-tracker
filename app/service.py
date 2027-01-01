@@ -68,6 +68,7 @@ class CostTracker:
     # ---- R2: actual usage logging + estimate-vs-actual ------------------
     def log_usage(self, provider, model, input_tokens, output_tokens,
                   cached_input_tokens=0, project_id="default", user_id="default",
+                  tenant_id="default",
                   estimated_input_tokens=None, estimated_cost=None,
                   idempotency_key=None) -> dict:
         """Record provider-reported usage. This is usage *ingestion*: hard
@@ -85,6 +86,7 @@ class CostTracker:
             with self._sessions() as s:
                 if idempotency_key is not None:
                     existing = s.scalar(select(UsageLog).where(
+                        UsageLog.tenant_id == tenant_id,
                         UsageLog.project_id == project_id,
                         UsageLog.user_id == user_id,
                         UsageLog.idempotency_key == idempotency_key))
@@ -95,7 +97,8 @@ class CostTracker:
                         return self._finish_log(self._log_dict(existing),
                                                 existing.actual_cost, estimated_cost)
                 row = UsageLog(
-                    provider=provider, model=model, project_id=project_id, user_id=user_id,
+                    provider=provider, model=model, tenant_id=tenant_id,
+                    project_id=project_id, user_id=user_id,
                     input_tokens=input_tokens, output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens, actual_cost=actual,
                     estimated_input_tokens=estimated_input_tokens,
@@ -103,7 +106,7 @@ class CostTracker:
                     pricing_version=price.version, idempotency_key=idempotency_key)
                 s.add(row)
                 s.flush()  # assign id; alerts see this row in the same txn
-                alerts = self._evaluate_budgets(s, project_id, user_id)
+                alerts = self._evaluate_budgets(s, project_id, user_id, tenant_id)
                 result = self._log_dict(row)
                 s.commit()  # usage log + alerts: one transaction
         except IntegrityError:
@@ -114,6 +117,7 @@ class CostTracker:
                 raise
             with self._sessions() as s:
                 existing = s.scalar(select(UsageLog).where(
+                    UsageLog.tenant_id == tenant_id,
                     UsageLog.project_id == project_id,
                     UsageLog.user_id == user_id,
                     UsageLog.idempotency_key == idempotency_key))
@@ -145,9 +149,14 @@ class CostTracker:
                 Decimal(str(actual)) - Decimal(str(estimated_cost)))
         return result
 
-    def list_usage(self, project_id=None, user_id=None, limit=100, project_ids=None):
+    def list_usage(self, project_id=None, user_id=None, limit=100, project_ids=None,
+                   tenant_id="default"):
+        # tenant_id=None is the explicit admin/global view; callers for
+        # a user principal must pass that principal's tenant.
         with self._sessions() as s:
             q = select(UsageLog).order_by(UsageLog.id.desc()).limit(limit)
+            if tenant_id is not None:
+                q = q.where(UsageLog.tenant_id == tenant_id)
             if project_ids is not None:
                 q = q.where(UsageLog.project_id.in_(project_ids))
             if project_id:
@@ -160,6 +169,7 @@ class CostTracker:
     def _log_dict(r: UsageLog) -> dict:
         return {
             "id": r.id, "provider": r.provider, "model": r.model,
+            "tenant_id": r.tenant_id,
             "project_id": r.project_id, "user_id": r.user_id,
             "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
             "cached_input_tokens": r.cached_input_tokens,
@@ -170,7 +180,7 @@ class CostTracker:
         }
 
     # ---- spending --------------------------------------------------------
-    def spending(self, scope: str, scope_id: str) -> dict:
+    def spending(self, scope: str, scope_id: str, tenant_id="default") -> dict:
         col = UsageLog.project_id if scope == "project" else UsageLog.user_id
         with self._sessions() as s:
             total, requests, inp, out = s.execute(
@@ -178,30 +188,37 @@ class CostTracker:
                        func.count(UsageLog.id),
                        func.coalesce(func.sum(UsageLog.input_tokens), 0),
                        func.coalesce(func.sum(UsageLog.output_tokens), 0))
-                .where(col == scope_id)).one()
-        return {"scope": scope, "scope_id": scope_id, "total_cost_usd": str(Decimal(str(total))),
+                .where(col == scope_id,
+                       *(() if tenant_id is None
+                         else (UsageLog.tenant_id == tenant_id,)))).one()
+        return {"tenant_id": tenant_id, "scope": scope, "scope_id": scope_id, "total_cost_usd": str(Decimal(str(total))),
                 "requests": requests, "input_tokens": int(inp), "output_tokens": int(out)}
 
     # ---- R6: budgets, soft + hard ---------------------------------------
-    def set_budget(self, scope, scope_id, limit_usd, period="monthly", hard_limit=False) -> dict:
+    def set_budget(self, scope, scope_id, limit_usd, period="monthly", hard_limit=False,
+                   tenant_id="default") -> dict:
         if scope not in ("project", "user"):
             raise ValueError("scope must be 'project' or 'user'")
         if period not in ("daily", "monthly"):
             raise ValueError("period must be 'daily' or 'monthly'")
         limit_usd = validate_money(limit_usd, "limit_usd", allow_zero=False)
         with self._sessions() as s:
-            b = Budget(scope=scope, scope_id=scope_id, period=period,
+            b = Budget(tenant_id=tenant_id, scope=scope, scope_id=scope_id, period=period,
                        limit_usd=limit_usd, hard_limit=hard_limit)
             s.add(b); s.commit()
             return self._budget_dict(b)
 
-    def list_budgets(self):
+    def list_budgets(self, tenant_id="default"):
+        # tenant_id=None: explicit admin/global view.
         with self._sessions() as s:
-            return [self._budget_dict(b) for b in s.scalars(select(Budget))]
+            q = select(Budget)
+            if tenant_id is not None:
+                q = q.where(Budget.tenant_id == tenant_id)
+            return [self._budget_dict(b) for b in s.scalars(q)]
 
     @staticmethod
     def _budget_dict(b: Budget) -> dict:
-        return {"id": b.id, "scope": b.scope, "scope_id": b.scope_id, "period": b.period,
+        return {"id": b.id, "tenant_id": b.tenant_id, "scope": b.scope, "scope_id": b.scope_id, "period": b.period,
                 "limit_usd": str(b.limit_usd), "hard_limit": b.hard_limit}
 
     @staticmethod
@@ -214,7 +231,9 @@ class CostTracker:
         start = datetime.combine(self._period_start(budget),
                                  datetime.min.time(), tzinfo=timezone.utc)
         total = s.scalar(select(func.coalesce(func.sum(UsageLog.actual_cost), 0))
-                         .where(col == budget.scope_id, UsageLog.created_at >= start))
+                         .where(col == budget.scope_id,
+                                UsageLog.tenant_id == budget.tenant_id,
+                                UsageLog.created_at >= start))
         return Decimal(str(total))
 
     def _reserved_in_period(self, s, budget):
@@ -222,10 +241,11 @@ class CostTracker:
         start = datetime.combine(self._period_start(budget),
                                  datetime.min.time(), tzinfo=timezone.utc)
         # reconciliation_required holds still count: provider may have billed.
-        total=s.scalar(select(func.coalesce(func.sum(BudgetReservation.amount_usd),0)).where(col==budget.scope_id,BudgetReservation.status.in_(("reserved","reconciliation_required")),BudgetReservation.created_at>=start))
+        total=s.scalar(select(func.coalesce(func.sum(BudgetReservation.amount_usd),0)).where(col==budget.scope_id,BudgetReservation.tenant_id==budget.tenant_id,BudgetReservation.status.in_(("reserved","reconciliation_required")),BudgetReservation.created_at>=start))
         return Decimal(str(total))
 
     def reserve_budget(self, project_id="default", user_id="default", estimated_cost=0,
+                       tenant_id="default",
                        provider=None, model=None, pricing_version=None) -> dict:
         """Atomic hold: spent + active reservations + estimate must fit hard limits.
         Lock makes check+insert atomic in-process; SELECT..FOR UPDATE locks budget
@@ -241,16 +261,18 @@ class CostTracker:
             self.pricing.get_version(provider, model, pricing_version)  # must exist
         with self._reserve_lock, self._sessions() as s:
             budgets = list(s.scalars(select(Budget).where(
+                Budget.tenant_id == tenant_id,
                 ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
                 ((Budget.scope == "user") & (Budget.scope_id == user_id))).with_for_update()))
             for b in budgets:
                 if b.hard_limit and self._spent_in_period(s, b) + self._reserved_in_period(s, b) + est > b.limit_usd:
                     raise BudgetExceededError(f"Hard budget limit would be exceeded (incl. reservations) for {b.scope}={b.scope_id}")
-            r = BudgetReservation(project_id=project_id, user_id=user_id, amount_usd=est,
+            r = BudgetReservation(tenant_id=tenant_id, project_id=project_id,
+                                  user_id=user_id, amount_usd=est,
                                   provider=provider, model=model,
                                   pricing_version=pricing_version)
             s.add(r); s.commit()
-            return {"id": r.id, "project_id": project_id, "user_id": user_id,
+            return {"id": r.id, "tenant_id": tenant_id, "project_id": project_id, "user_id": user_id,
                     "amount_usd": str(est), "status": r.status,
                     "provider": provider, "model": model,
                     "pricing_version": pricing_version}
@@ -295,7 +317,7 @@ class CostTracker:
             ref = now or datetime.now(timezone.utc)
             c = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
             age = max(0.0, (ref - c).total_seconds())
-        return {"id": r.id, "project_id": r.project_id, "user_id": r.user_id,
+        return {"id": r.id, "tenant_id": r.tenant_id, "project_id": r.project_id, "user_id": r.user_id,
                 "amount_usd": str(r.amount_usd), "status": r.status,
                 "provider": r.provider, "model": r.model,
                 "pricing_version": r.pricing_version,
@@ -477,7 +499,7 @@ class CostTracker:
                 actual = calculate_cost(price, input_tokens, output_tokens,
                                         cached_input_tokens)
                 row = UsageLog(
-                    provider=provider, model=model,
+                    provider=provider, model=model, tenant_id=r.tenant_id,
                     project_id=r.project_id, user_id=r.user_id,
                     input_tokens=input_tokens, output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens, actual_cost=actual,
@@ -490,7 +512,7 @@ class CostTracker:
                 r.status = "settled"
                 r.usage_log_id = row.id
                 r.settled_at = datetime.now(timezone.utc)
-                alerts = self._evaluate_budgets(s, r.project_id, r.user_id)
+                alerts = self._evaluate_budgets(s, r.project_id, r.user_id, r.tenant_id)
                 result = self._log_dict(row)
                 s.commit()  # log + settled + alerts: single atomic commit
         except IntegrityError:
@@ -508,12 +530,13 @@ class CostTracker:
         return self._finish_log(result, actual, estimated_cost)
 
     def check_budget(self, project_id="default", user_id="default",
-                     estimated_cost=None) -> dict:
+                     estimated_cost=None, tenant_id="default") -> dict:
         """Pre-request check. Hard limit + estimate over limit => blocked."""
         est = validate_money(estimated_cost, "estimated_cost") if estimated_cost is not None else Decimal(0)
         checks = []
         with self._sessions() as s:
             budgets = list(s.scalars(select(Budget).where(
+                Budget.tenant_id == tenant_id,
                 ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
                 ((Budget.scope == "user") & (Budget.scope_id == user_id)))))
             for b in budgets:
@@ -528,18 +551,20 @@ class CostTracker:
                                "thresholds_crossed": [t for t in ALERT_THRESHOLDS if pct >= t]})
         return {"allowed": not any(c["blocked"] for c in checks), "checks": checks}
 
-    def enforce_budget(self, project_id="default", user_id="default", estimated_cost=None):
-        result = self.check_budget(project_id, user_id, estimated_cost)
+    def enforce_budget(self, project_id="default", user_id="default", estimated_cost=None,
+                       tenant_id="default"):
+        result = self.check_budget(project_id, user_id, estimated_cost, tenant_id=tenant_id)
         if not result["allowed"]:
             raise BudgetExceededError(
                 f"Hard budget limit would be exceeded for project={project_id} user={user_id}: "
                 f"{result['checks']}")
         return result
 
-    def _evaluate_budgets(self, s, project_id, user_id):
+    def _evaluate_budgets(self, s, project_id, user_id, tenant_id="default"):
         """Record 50/80/100% alerts once per budget+period+threshold."""
         triggered = []
         budgets = list(s.scalars(select(Budget).where(
+            Budget.tenant_id == tenant_id,
             ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
             ((Budget.scope == "user") & (Budget.scope_id == user_id)))))
         for b in budgets:
@@ -556,12 +581,12 @@ class CostTracker:
                     continue
                 try:  # savepoint: a concurrent alert must not abort settlement
                     with s.begin_nested():
-                        s.add(Alert(budget_id=b.id, period_start=period_start,
+                        s.add(Alert(tenant_id=b.tenant_id, budget_id=b.id, period_start=period_start,
                                     threshold_pct=t, spent_usd=spent))
                         s.flush()
                 except IntegrityError:
                     continue
-                triggered.append({"budget_id": b.id, "scope": b.scope,
+                triggered.append({"budget_id": b.id, "tenant_id": b.tenant_id, "scope": b.scope,
                                   "scope_id": b.scope_id, "threshold_pct": t,
                                   "period_start": period_start.isoformat(),
                                   "spent_usd": str(spent), "limit_usd": str(b.limit_usd)})

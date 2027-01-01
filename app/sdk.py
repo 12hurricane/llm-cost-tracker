@@ -52,9 +52,9 @@ def extract_usage(response) -> dict:
 
 class TrackedClient:
     def __init__(self, tracker: CostTracker, provider, model,
-                 project_id="default", user_id="default"):
+                 project_id="default", user_id="default", tenant_id="default"):
         self.tracker, self.provider, self.model = tracker, provider, model
-        self.project_id, self.user_id = project_id, user_id
+        self.project_id, self.user_id, self.tenant_id = project_id, user_id, tenant_id
         self.last_log = None
 
     def call(self, provider_call, prompt="", expected_output_tokens=0):
@@ -66,6 +66,7 @@ class TrackedClient:
         # pricing changes while the provider request is in flight.
         reservation = self.tracker.reserve_budget(
             self.project_id, self.user_id, estimate["estimated_cost_usd"],
+            tenant_id=self.tenant_id,
             provider=self.provider, model=self.model,
             pricing_version=estimate["pricing_version"])
         try:

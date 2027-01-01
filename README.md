@@ -281,3 +281,27 @@ Admin endpoints require an explicit `admin` principal.
   principal's key is likewise rejected — each credential must map to
   exactly one identity. Error messages never contain key material.
   Distinct user/admin keys are unaffected.
+
+## v0.5.0 — true tenant isolation
+
+- `tenant_id` is now a column on `usage_logs`, `budgets`,
+  `budget_reservations` and `alerts`, and part of the idempotency
+  unique scope `(tenant_id, project_id, user_id, idempotency_key)`.
+  Two tenants may both use project `production` (and the same
+  idempotency key) without seeing, spending against, reserving
+  against or alerting on each other's data: every usage/spending/
+  budget/reservation/alert query is tenant-filtered in the service
+  layer, and settlement inherits the reservation's tenant.
+- Principals carry a tenant: `"tenant_id"` in
+  `LLM_COST_TRACKER_PRINCIPALS_JSON` (user wildcard `"*"` rejected,
+  fail closed). A user is pinned to its tenant — requesting another
+  tenant is 403. **Admin remains global** (all tenants, or one tenant
+  via `?tenant_id=` / body `tenant_id`). Legacy user key tenant:
+  `LLM_COST_TRACKER_TENANT_ID` (default `default`); principals without
+  `tenant_id` default to the `default` tenant.
+- Migration is in place and rerun-safe: pre-v0.5 rows are backfilled
+  to tenant `default`; the old scoped-idempotency index is replaced
+  by the tenant-scoped one.
+- Honest limits unchanged: principals are env-configured (no DB
+  membership tables, key rotation/revocation UI), MCP is trusted
+  local stdio only and not tenant-authorized — do not network-expose.

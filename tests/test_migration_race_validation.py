@@ -67,13 +67,13 @@ def test_concurrent_idempotency_different_payload_conflicts(tmp_path):
     entered, release = threading.Event(), threading.Event()
     orig = t._evaluate_budgets
 
-    def slow_evaluate(s, project_id, user_id):
+    def slow_evaluate(s, project_id, user_id, *a):
         # Winner has flushed (uncommitted) and holds the write txn here;
         # the loser passes its existence check, then blocks on flush
         # until the winner commits and hits the unique constraint.
         entered.set()
         release.wait(timeout=5)
-        return orig(s, project_id, user_id)
+        return orig(s, project_id, user_id, *a)
 
     t._evaluate_budgets = slow_evaluate
     results, errors = {}, {}
@@ -107,9 +107,9 @@ def test_concurrent_idempotency_same_payload_returns_original(tmp_path):
     entered, release = threading.Event(), threading.Event()
     orig = t._evaluate_budgets
 
-    def slow_evaluate(s, project_id, user_id):
+    def slow_evaluate(s, project_id, user_id, *a):
         entered.set(); release.wait(timeout=5)
-        return orig(s, project_id, user_id)
+        return orig(s, project_id, user_id, *a)
 
     t._evaluate_budgets = slow_evaluate
     results, errors = {}, {}
