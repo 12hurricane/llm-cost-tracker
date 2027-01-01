@@ -44,6 +44,19 @@ class Budget(Base):
     hard_limit: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class BudgetReservation(Base):
+    """Pre-request hold on budget (FR-13). reserved -> settled|released."""
+    __tablename__ = "budget_reservations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
+    user_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
+    amount_usd: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    status: Mapped[str] = mapped_column(String(20), default="reserved", index=True)
+    usage_log_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Alert(Base):
     __tablename__ = "alerts"
     id: Mapped[int] = mapped_column(primary_key=True)

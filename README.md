@@ -89,3 +89,6 @@ The wrapper never sees or stores your provider API key.
 - Pricing is manual config (no automatic provider price sync yet).
 - Alerts are recorded in the DB/API response; no email/Slack delivery yet.
 - No auth, multi-tenancy billing, or invoice reconciliation yet.
+
+## Budget reservations (FR-13) + SRS
+Full spec: [docs/SRS.md](docs/SRS.md). SDK flow is now estimate → **atomic reserve** (spent + active reservations + estimate ≤ hard limit; lock + PostgreSQL row-lock) → provider call → **settle** with actual usage, or **release** on provider failure. Concurrent reservations cannot exceed a hard limit (tested).

@@ -45,12 +45,16 @@ class TrackedClient:
         estimate = self.tracker.estimate(self.provider, self.model, prompt=prompt,
                                          expected_output_tokens=expected_output_tokens)
         # Hard limits enforced BEFORE the request is sent.
-        self.tracker.enforce_budget(self.project_id, self.user_id,
-                                    estimated_cost=estimate["estimated_cost_usd"])
-        response = provider_call()
-        usage = extract_usage(response)
-        self.last_log = self.tracker.log_usage(
-            self.provider, self.model, project_id=self.project_id, user_id=self.user_id,
+        reservation = self.tracker.reserve_budget(self.project_id, self.user_id,
+                                                  estimate["estimated_cost_usd"])
+        try:
+            response = provider_call()
+            usage = extract_usage(response)
+        except Exception:
+            self.tracker.release_reservation(reservation["id"])  # failed call: hold freed
+            raise
+        self.last_log = self.tracker.settle_reservation(
+            reservation["id"], self.provider, self.model,
             estimated_input_tokens=estimate["estimated_input_tokens"],
             estimated_cost=estimate["estimated_cost_usd"], **usage)
         return response

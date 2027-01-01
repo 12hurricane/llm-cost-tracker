@@ -10,7 +10,8 @@ from sqlalchemy import func, select
 
 from .cost import calculate_cost
 from .pricing import PricingStore
-from .store import Alert, Budget, UsageLog, make_session_factory
+from .store import Alert, Budget, BudgetReservation, UsageLog, make_session_factory
+import threading
 from .tokenizer import estimate_tokens
 
 ALERT_THRESHOLDS = (50, 80, 100)
@@ -24,6 +25,7 @@ class CostTracker:
     def __init__(self, session_factory=None, pricing: PricingStore | None = None):
         self._sessions = session_factory or make_session_factory()
         self.pricing = pricing or PricingStore()
+        self._reserve_lock = threading.Lock()  # serialises reserve check+insert; Postgres also row-locks budgets
 
     # ---- R1: estimation -------------------------------------------------
     def estimate(self, provider, model, prompt="", expected_output_tokens=0,
@@ -130,6 +132,53 @@ class CostTracker:
                          .where(col == budget.scope_id, UsageLog.created_at >= start))
         return Decimal(str(total))
 
+    def _reserved_in_period(self, s, budget):
+        col = BudgetReservation.project_id if budget.scope=="project" else BudgetReservation.user_id
+        now=datetime.now(timezone.utc); start=now.replace(hour=0,minute=0,second=0,microsecond=0)
+        if budget.period=="monthly": start=start.replace(day=1)
+        total=s.scalar(select(func.coalesce(func.sum(BudgetReservation.amount_usd),0)).where(col==budget.scope_id,BudgetReservation.status=="reserved",BudgetReservation.created_at>=start))
+        return Decimal(str(total))
+
+    def reserve_budget(self, project_id="default", user_id="default", estimated_cost=0) -> dict:
+        """Atomic hold: spent + active reservations + estimate must fit hard limits.
+        Lock makes check+insert atomic in-process; SELECT..FOR UPDATE locks budget
+        rows on PostgreSQL for multi-process safety (SQLite ignores FOR UPDATE)."""
+        est=Decimal(str(estimated_cost))
+        with self._reserve_lock, self._sessions() as s:
+            budgets=list(s.scalars(select(Budget).where(((Budget.scope=="project")&(Budget.scope_id==project_id))|((Budget.scope=="user")&(Budget.scope_id==user_id))).with_for_update()))
+            for b in budgets:
+                if b.hard_limit and self._spent_in_period(s,b)+self._reserved_in_period(s,b)+est > b.limit_usd:
+                    raise BudgetExceededError(f"Hard budget limit would be exceeded (incl. reservations) for {b.scope}={b.scope_id}")
+            r=BudgetReservation(project_id=project_id,user_id=user_id,amount_usd=est)
+            s.add(r); s.commit()
+            return {"id":r.id,"project_id":project_id,"user_id":user_id,"amount_usd":str(est),"status":r.status}
+
+    def release_reservation(self, reservation_id) -> dict:
+        with self._reserve_lock, self._sessions() as s:
+            r=s.get(BudgetReservation,reservation_id)
+            if r is None: raise ValueError("reservation not found")
+            if r.status=="reserved": r.status="released"; s.commit()
+            return {"id":r.id,"status":r.status,"amount_usd":str(r.amount_usd)}
+
+    def settle_reservation(self, reservation_id, provider, model, input_tokens, output_tokens, cached_input_tokens=0, estimated_input_tokens=None, estimated_cost=None) -> dict:
+        """Log actual usage and settle hold in one step; idempotent-safe: only reserved settles."""
+        with self._reserve_lock, self._sessions() as s:
+            r=s.get(BudgetReservation,reservation_id)
+            if r is None: raise ValueError("reservation not found")
+            if r.status!="reserved": raise ValueError(f"reservation already {r.status}")
+            project_id,user_id=r.project_id,r.user_id
+            r.status="settling"; s.commit()  # claim before logging, prevents double-settle
+        try:
+            log=self.log_usage(provider,model,input_tokens,output_tokens,cached_input_tokens,project_id,user_id,estimated_input_tokens,estimated_cost)
+        except Exception:
+            with self._sessions() as s:
+                r=s.get(BudgetReservation,reservation_id); r.status="reserved"; s.commit()
+            raise
+        with self._sessions() as s:
+            r=s.get(BudgetReservation,reservation_id); r.status="settled"; r.usage_log_id=log["id"]; r.settled_at=datetime.now(timezone.utc); s.commit()
+        log["reservation"]={"id":reservation_id,"status":"settled"}
+        return log
+
     def check_budget(self, project_id="default", user_id="default",
                      estimated_cost=None) -> dict:
         """Pre-request check. Hard limit + estimate over limit => blocked."""
@@ -141,10 +190,11 @@ class CostTracker:
                 ((Budget.scope == "user") & (Budget.scope_id == user_id)))))
             for b in budgets:
                 spent = self._spent_in_period(s, b)
-                projected = spent + est
+                reserved = self._reserved_in_period(s, b)
+                projected = spent + reserved + est
                 pct = float(projected / b.limit_usd * 100) if b.limit_usd else 100.0
                 blocked = bool(b.hard_limit and projected > b.limit_usd)
-                checks.append({**self._budget_dict(b), "spent_usd": str(spent),
+                checks.append({**self._budget_dict(b), "spent_usd": str(spent), "reserved_usd": str(reserved),
                                "projected_usd": str(projected),
                                "percent_used": round(pct, 2), "blocked": blocked,
                                "thresholds_crossed": [t for t in ALERT_THRESHOLDS if pct >= t]})
