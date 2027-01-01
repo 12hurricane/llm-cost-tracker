@@ -676,3 +676,26 @@ def test_pg_api_key_lifecycle(pg, monkeypatch):
     assert c.get("/models", headers={"X-API-Key": new_key}).status_code == 200
     listed = c.get("/api-keys", headers=admin).json()
     assert len(listed) == 2 and all("key_hash" not in x for x in listed)
+
+
+def test_pg_mcp_auth_tenant_isolation(pg, monkeypatch):
+    """v0.7 MCP tools on PostgreSQL: DB-key principal enforced, forged
+    tenant denied, revocation effective next call."""
+    import app.tools as tools
+    from app import apikeys
+    for v in ("LLM_COST_TRACKER_API_KEY", "LLM_COST_TRACKER_ADMIN_API_KEY",
+              "LLM_COST_TRACKER_PRINCIPALS_JSON"):
+        monkeypatch.delenv(v, raising=False)
+    tracker = pg(); tools._tracker = tracker
+    created = apikeys.create_api_key(
+        tracker.session_factory, tenant_id="acme", principal_id="alice",
+        role="user", projects=["production"], created_by="ops")
+    monkeypatch.setenv("LLM_COST_TRACKER_MCP_API_KEY", created["api_key"])
+    tools.log_llm_usage("groq", "llama-3.1-8b-instant", 1000, 0,
+                        project_id="production")
+    assert tools.get_project_spending("production")["requests"] == 1
+    with pytest.raises(tools.McpAuthError):
+        tools.get_project_spending("production", tenant_id="globex")
+    apikeys.revoke_api_key(tracker.session_factory, created["key_id"])
+    with pytest.raises(tools.McpAuthError):
+        tools.get_project_spending("production")

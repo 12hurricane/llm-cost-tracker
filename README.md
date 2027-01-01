@@ -522,3 +522,19 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: admins are global root credentials, no
   rate limiting or key-management audit trail yet; MCP remains
   trusted local stdio only.
+
+## v0.7.0 — MCP authentication and tenant isolation
+
+- **MCP tools are authenticated.** Set `LLM_COST_TRACKER_MCP_API_KEY`
+  to a DB-backed (`lct_...`) or env-configured API key; every tool
+  call resolves the principal fresh (revocation/expiry effective on
+  the next call, no cache) and fails closed when the credential is
+  missing, invalid, expired or revoked. The server also refuses to
+  start without a valid credential.
+- **Tenant identity comes from the principal**, never from tool
+  arguments: a user key can only log/query its own tenant, projects
+  and user id (forged/wildcard tenant or project values are denied);
+  admin keys follow the explicit global-admin policy.
+- Transport remains **local stdio only** — do not expose MCP over a
+  network. Honest limits unchanged: admins are global root
+  credentials; no rate limiting or key-management audit trail yet.

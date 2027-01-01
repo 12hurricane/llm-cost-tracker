@@ -3,12 +3,12 @@
 Run:  python -m app.mcp_server        (requires: pip install "mcp[cli]")
 The tool logic itself lives in app/tools.py and is unit-tested without MCP.
 
-SECURITY BOUNDARY: local stdio ONLY, trusted-local-process functionality.
-It enforces NO tenant authorization and REST API-key auth does NOT
-protect it. Never expose it over a network / remote transport without
-equivalent per-principal authorization first.
+SECURITY: local stdio ONLY. Every tool call authenticates via
+LLM_COST_TRACKER_MCP_API_KEY and enforces tenant/project/user
+authorization (v0.7.0); missing/invalid credentials fail closed.
+Never expose over a network transport.
 """
-from .tools import TOOLS
+from .tools import TOOLS, McpAuthError, _principal
 
 
 def main():
@@ -16,6 +16,10 @@ def main():
         from mcp.server.fastmcp import FastMCP
     except ImportError:
         raise SystemExit('MCP SDK not installed. Run: pip install "mcp[cli]"')
+    try:
+        _principal()  # fail closed at startup; re-checked per call
+    except McpAuthError as e:
+        raise SystemExit(f"MCP authentication failed: {e}")
     server = FastMCP("llm-cost-tracker")
     for fn in TOOLS:
         server.tool()(fn)

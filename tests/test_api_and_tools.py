@@ -42,7 +42,13 @@ def test_api_flow(monkeypatch):
     assert c.post("/estimate", headers=user, json={"provider": "x", "model": "y"}).status_code == 404
 
 
-def test_mcp_tools_query_spending():
+def test_mcp_tools_query_spending(monkeypatch):
+    monkeypatch.delenv('LLM_COST_TRACKER_PRINCIPALS_JSON', raising=False)
+    monkeypatch.setenv('LLM_COST_TRACKER_API_KEY', 'mcp-user-key')
+    monkeypatch.setenv('LLM_COST_TRACKER_MCP_API_KEY', 'mcp-user-key')
+    monkeypatch.setenv('LLM_COST_TRACKER_USER_ID', 'tariq')
+    monkeypatch.setenv('LLM_COST_TRACKER_USER_PROJECTS', 'demo')
+    monkeypatch.delenv('LLM_COST_TRACKER_TENANT_ID', raising=False)
     tools._tracker = fresh()
     tools.log_llm_usage("groq", "llama-3.1-8b-instant", 1_000_000, 0,
                         project_id="demo", user_id="tariq")
