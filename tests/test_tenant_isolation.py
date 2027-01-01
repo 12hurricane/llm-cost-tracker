@@ -133,3 +133,94 @@ def test_migration_backfills_default_tenant(tmp_path):
                 user_id="u",idempotency_key="req-1",tenant_id="acme")
     t2=CostTracker(session_factory=make_session_factory(url))
     assert t2.spending("project","production",tenant_id=None)["requests"]==2
+
+# ---- v0.5.1 hardening ---------------------------------------------------
+def test_budget_uniqueness_upsert_and_tenant_scope():
+    t=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    a=t.set_budget("project","production","1.00",tenant_id="acme")
+    b=t.set_budget("project","production","2.00",hard_limit=True,tenant_id="acme")
+    assert a["id"]==b["id"] and float(b["limit_usd"])==2.0 and b["hard_limit"]
+    assert len(t.list_budgets(tenant_id="acme"))==1  # updated, not duplicated
+    # Same scope in another tenant / another period: distinct budgets.
+    t.set_budget("project","production","3.00",tenant_id="globex")
+    t.set_budget("project","production","4.00",period="daily",tenant_id="acme")
+    assert len(t.list_budgets(tenant_id=None))==3
+
+def test_v051_migration_not_null_dedupe_budgets_and_indexes(tmp_path):
+    """v0.5-shaped DB: nullable tenant_id (with NULLs), duplicate
+    budgets, redundant plain unique indexes beside constraints."""
+    db=tmp_path/"v05.db"; con=sqlite3.connect(db)
+    con.executescript("""
+    CREATE TABLE usage_logs (id INTEGER PRIMARY KEY, provider VARCHAR(50), model VARCHAR(100),
+      tenant_id VARCHAR(100), project_id VARCHAR(100), user_id VARCHAR(100),
+      input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER,
+      actual_cost NUMERIC(18,8), estimated_input_tokens INTEGER,
+      estimated_cost NUMERIC(18,8), pricing_version INTEGER, reservation_id INTEGER UNIQUE,
+      idempotency_key VARCHAR(200), created_at DATETIME,
+      UNIQUE (tenant_id, project_id, user_id, idempotency_key));
+    CREATE UNIQUE INDEX uq_usage_logs_tenant_idempotency
+      ON usage_logs (tenant_id, project_id, user_id, idempotency_key);
+    CREATE UNIQUE INDEX uq_usage_logs_reservation_id ON usage_logs (reservation_id);
+    INSERT INTO usage_logs VALUES (1,'groq','m',NULL,'production','u',100,0,0,0.001,
+      NULL,NULL,1,NULL,'k1','2027-01-01 00:00:00');
+    CREATE TABLE budgets (id INTEGER PRIMARY KEY, tenant_id VARCHAR(100), scope VARCHAR(20),
+      scope_id VARCHAR(100), period VARCHAR(20), limit_usd NUMERIC(18,8), hard_limit BOOLEAN);
+    INSERT INTO budgets VALUES (1,'acme','project','production','monthly',1.0,0);
+    INSERT INTO budgets VALUES (2,'acme','project','production','monthly',5.0,1);
+    INSERT INTO budgets VALUES (3,NULL,'project','production','monthly',9.0,0);
+    CREATE TABLE budget_reservations (id INTEGER PRIMARY KEY, tenant_id VARCHAR(100),
+      project_id VARCHAR(100), user_id VARCHAR(100), amount_usd NUMERIC(18,8),
+      status VARCHAR(30), provider VARCHAR(50), model VARCHAR(100),
+      pricing_version INTEGER, usage_log_id INTEGER, created_at DATETIME, settled_at DATETIME);
+    INSERT INTO budget_reservations VALUES (1,NULL,'production','u',0.01,'reserved',
+      NULL,NULL,NULL,NULL,'2027-01-01 00:00:00',NULL);
+    CREATE TABLE alerts (id INTEGER PRIMARY KEY, tenant_id VARCHAR(100), budget_id INTEGER,
+      period_start DATE, threshold_pct INTEGER, spent_usd NUMERIC(18,8), created_at DATETIME,
+      UNIQUE (tenant_id, budget_id, period_start, threshold_pct));
+    CREATE UNIQUE INDEX uq_alerts_tenant_budget_period_threshold
+      ON alerts (tenant_id, budget_id, period_start, threshold_pct);
+    INSERT INTO alerts VALUES (1,'acme',1,'2027-01-01',50,0.5,'2027-01-01 00:00:00');
+    """); con.commit(); con.close()
+    url=f"sqlite:///{db}"
+    t=CostTracker(session_factory=make_session_factory(url))
+    make_session_factory(url)  # rerun safe
+    con=sqlite3.connect(db)
+    for table in ("usage_logs","budgets","budget_reservations","alerts"):
+        col=[r for r in con.execute(f"PRAGMA table_info({table})") if r[1]=="tenant_id"][0]
+        assert col[3]==1, f"{table}.tenant_id still nullable"
+        assert con.execute(f"SELECT COUNT(*) FROM {table} WHERE tenant_id IS NULL").fetchone()[0]==0
+    # Duplicate budgets collapsed to most recent (id 2, limit 5, hard);
+    # NULL-tenant budget became its own 'default' budget; alert repointed.
+    budgets=t.list_budgets(tenant_id=None)
+    assert sorted((b["tenant_id"],float(b["limit_usd"])) for b in budgets)==[
+        ("acme",5.0),("default",9.0)]
+    assert con.execute("SELECT budget_id FROM alerts").fetchone()[0]==2
+    # Redundant plain indexes dropped; exactly one unique per scope.
+    from app.store import _unique_sets
+    from sqlalchemy import create_engine
+    e=create_engine(url)
+    with e.connect() as c:
+        for table,cols in (("usage_logs",("tenant_id","project_id","user_id","idempotency_key")),
+                           ("usage_logs",("reservation_id",)),
+                           ("alerts",("tenant_id","budget_id","period_start","threshold_pct")),
+                           ("budgets",("tenant_id","scope","scope_id","period"))):
+            covering=[n for n,cc,_ in _unique_sets(e,c,table) if cc==cols]
+            assert len(covering)==1,(table,cols,covering)
+    # NOT NULL actually enforced.
+    import sqlite3 as s3
+    with pytest.raises(s3.IntegrityError):
+        con.execute("INSERT INTO budgets (tenant_id,scope,scope_id,period,limit_usd) "
+                    "VALUES (NULL,'project','x','monthly',1)")
+    con.close()
+    assert t.spending("project","production",tenant_id="default")["requests"]==1
+
+def test_concurrent_init_same_sqlite_file(tmp_path):
+    import threading
+    url=f"sqlite:///{tmp_path/'race.db'}"
+    errors=[]
+    def init():
+        try: make_session_factory(url)
+        except Exception as ex: errors.append(ex)
+    threads=[threading.Thread(target=init) for _ in range(8)]
+    [th.start() for th in threads]; [th.join(30) for th in threads]
+    assert not errors,errors

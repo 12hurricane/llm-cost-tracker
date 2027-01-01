@@ -300,3 +300,198 @@ def test_pg_tenant_authorization(pg, monkeypatch):
                      "key_sha256": h("alice-key")}])
     assert c.get("/models", headers=alice).status_code == 503
     assert c.get("/ready").status_code == 503
+
+
+def test_pg_same_project_same_user_tenant_isolation(pg, monkeypatch):
+    """v0.5.1: identical project_id AND user_id in two tenants stay
+    isolated on PostgreSQL (usage/spending/budgets/alerts/reservations/
+    idempotency), tenant_id NOT NULL, no duplicate unique indexes,
+    budget uniqueness, concurrent init under advisory lock."""
+    from fastapi.testclient import TestClient
+    import app.main as main
+    from app.store import _unique_sets
+
+    def h(k):
+        return hashlib.sha256(k.encode()).hexdigest()
+    for v in ("LLM_COST_TRACKER_API_KEY", "LLM_COST_TRACKER_ADMIN_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", json.dumps([
+        {"id": "alice", "role": "user", "tenant_id": "acme",
+         "projects": ["production"], "key_sha256": h("alice-key")},
+        {"id": "bob", "role": "user", "tenant_id": "globex",
+         "projects": ["production"], "key_sha256": h("bob-key")},
+        {"id": "ops", "role": "admin", "projects": ["*"],
+         "key_sha256": h("ops-key")}]))
+    main.tracker = pg()
+    c = TestClient(main.app)
+    alice, bob, admin = ({"X-API-Key": k} for k in
+                         ("alice-key", "bob-key", "ops-key"))
+    usage = lambda uid, tok: {"provider": "groq",
+                              "model": "llama-3.1-8b-instant",
+                              "input_tokens": tok, "output_tokens": 0,
+                              "project_id": "production", "user_id": uid}
+    assert c.post("/usage", json=usage("alice", 1000),
+                  headers=alice).status_code == 201
+    assert c.post("/usage", json=usage("bob", 2000),
+                  headers=bob).status_code == 201
+    sa = c.get("/spending/project/production", headers=alice).json()
+    sb = c.get("/spending/project/production", headers=bob).json()
+    assert (sa["requests"], sa["input_tokens"]) == (1, 1000)
+    assert (sb["requests"], sb["input_tokens"]) == (1, 2000)
+    assert c.get("/spending/project/production", headers=alice,
+                 params={"tenant_id": "globex"}).status_code == 403
+    assert c.get("/spending/project/production",
+                 headers=admin).json()["requests"] == 2
+    # Budgets: same scope both tenants distinct; re-set upserts.
+    for tenant in ("acme", "globex"):
+        r = c.post("/budgets", headers=admin, json={
+            "tenant_id": tenant, "scope": "project",
+            "scope_id": "production", "limit_usd": "0.000001"})
+        assert r.status_code == 201 and r.json()["tenant_id"] == tenant
+    r = c.post("/budgets", headers=admin, json={
+        "tenant_id": "acme", "scope": "project", "scope_id": "production",
+        "limit_usd": "0.000002"})
+    assert r.status_code == 201
+    assert len(c.get("/budgets", headers=alice).json()) == 1
+    assert len(c.get("/budgets", headers=bob).json()) == 1
+    assert len(c.get("/budgets", headers=admin).json()) == 2
+    # Service level, identical user_id: idempotency + reservations.
+    t = pg()
+    kw = dict(project_id="production", user_id="u", idempotency_key="req-1")
+    a = t.log_usage("groq", "llama-3.1-8b-instant", 100, 0,
+                    tenant_id="acme", **kw)
+    b = t.log_usage("groq", "llama-3.1-8b-instant", 100, 0,
+                    tenant_id="globex", **kw)
+    assert a["id"] != b["id"]
+    assert t.log_usage("groq", "llama-3.1-8b-instant", 100, 0,
+                       tenant_id="acme", **kw)["id"] == a["id"]
+    t.set_budget("project", "production", "0.10", hard_limit=True,
+                 period="daily", tenant_id="acme")
+    t.reserve_budget("production", "u", "0.09", tenant_id="acme")
+    with pytest.raises(BudgetExceededError):
+        t.reserve_budget("production", "u", "0.02", tenant_id="acme")
+    r2 = t.reserve_budget("production", "u", "0.09", tenant_id="globex")
+    log = t.settle_reservation(r2["id"], "groq", "llama-3.1-8b-instant",
+                               1000, 0)
+    assert log["tenant_id"] == "globex"
+    # Schema: tenant_id NOT NULL everywhere; one unique per scope.
+    engine = create_engine(URL)
+    with engine.connect() as conn:
+        nullable = conn.execute(text(
+            "SELECT table_name FROM information_schema.columns "
+            "WHERE column_name='tenant_id' AND is_nullable='YES' "
+            "AND table_name IN ('usage_logs','budgets',"
+            "'budget_reservations','alerts')")).fetchall()
+        assert nullable == []
+        for table, cols in (
+                ("usage_logs", ("tenant_id", "project_id", "user_id",
+                                "idempotency_key")),
+                ("usage_logs", ("reservation_id",)),
+                ("alerts", ("tenant_id", "budget_id", "period_start",
+                            "threshold_pct")),
+                ("budgets", ("tenant_id", "scope", "scope_id", "period"))):
+            covering = [n for n, cc, _ in _unique_sets(engine, conn, table)
+                        if cc == cols]
+            assert len(covering) == 1, (table, cols, covering)
+        # Alerts recorded per tenant only (tiny soft budgets above).
+        alert_tenants = {r[0] for r in conn.execute(
+            text("SELECT DISTINCT tenant_id FROM alerts")).fetchall()}
+        assert alert_tenants <= {"acme", "globex"}
+    engine.dispose()
+    # Concurrent startup/migration: advisory lock serialises DDL.
+    results, errors = run_concurrent(
+        [lambda: make_session_factory(URL) for _ in range(6)])
+    assert not [e for e in errors if e], errors
+    assert pg().spending("project", "production",
+                         tenant_id=None)["requests"] >= 4
+
+
+def test_pg_v051_migration_not_null_and_budget_dedupe(pg):
+    """Real v0.5 predecessor on PG: nullable tenant_id with NULLs,
+    duplicate budgets, redundant plain unique indexes."""
+    engine = create_engine(URL)
+    with engine.begin() as c:
+        for tbl in ("alerts", "budget_reservations", "budgets", "usage_logs"):
+            c.execute(text(f"DROP TABLE IF EXISTS {tbl} CASCADE"))
+        c.execute(text("""
+            CREATE TABLE usage_logs (
+              id SERIAL PRIMARY KEY, provider VARCHAR(50), model VARCHAR(100),
+              tenant_id VARCHAR(100), project_id VARCHAR(100),
+              user_id VARCHAR(100), input_tokens INTEGER,
+              output_tokens INTEGER, cached_input_tokens INTEGER DEFAULT 0,
+              actual_cost NUMERIC(18,8), estimated_input_tokens INTEGER,
+              estimated_cost NUMERIC(18,8), pricing_version INTEGER,
+              reservation_id INTEGER UNIQUE, idempotency_key VARCHAR(200),
+              created_at TIMESTAMPTZ DEFAULT now(),
+              UNIQUE (tenant_id, project_id, user_id, idempotency_key))"""))
+        c.execute(text("CREATE UNIQUE INDEX uq_usage_logs_tenant_idempotency "
+                       "ON usage_logs (tenant_id, project_id, user_id, "
+                       "idempotency_key)"))
+        c.execute(text("CREATE UNIQUE INDEX uq_usage_logs_reservation_id "
+                       "ON usage_logs (reservation_id)"))
+        c.execute(text("""
+            INSERT INTO usage_logs (provider, model, tenant_id, project_id,
+              user_id, input_tokens, output_tokens, actual_cost,
+              pricing_version, idempotency_key)
+            VALUES ('groq','m',NULL,'production','u',100,0,0.001,1,'k1')"""))
+        c.execute(text("""
+            CREATE TABLE budgets (id SERIAL PRIMARY KEY,
+              tenant_id VARCHAR(100), scope VARCHAR(20),
+              scope_id VARCHAR(100), period VARCHAR(20),
+              limit_usd NUMERIC(18,8), hard_limit BOOLEAN)"""))
+        c.execute(text("INSERT INTO budgets (tenant_id,scope,scope_id,"
+                       "period,limit_usd,hard_limit) VALUES "
+                       "('acme','project','production','monthly',1,false),"
+                       "('acme','project','production','monthly',5,true),"
+                       "(NULL,'project','production','monthly',9,false)"))
+        c.execute(text("""
+            CREATE TABLE budget_reservations (id SERIAL PRIMARY KEY,
+              tenant_id VARCHAR(100), project_id VARCHAR(100),
+              user_id VARCHAR(100), amount_usd NUMERIC(18,8),
+              status VARCHAR(30), provider VARCHAR(50), model VARCHAR(100),
+              pricing_version INTEGER, usage_log_id INTEGER,
+              created_at TIMESTAMPTZ DEFAULT now(), settled_at TIMESTAMPTZ)"""))
+        c.execute(text("INSERT INTO budget_reservations (tenant_id,"
+                       "project_id,user_id,amount_usd,status) VALUES "
+                       "(NULL,'production','u',0.01,'reserved')"))
+        c.execute(text("""
+            CREATE TABLE alerts (id SERIAL PRIMARY KEY,
+              tenant_id VARCHAR(100), budget_id INTEGER,
+              period_start DATE, threshold_pct INTEGER,
+              spent_usd NUMERIC(18,8), created_at TIMESTAMPTZ DEFAULT now(),
+              UNIQUE (tenant_id, budget_id, period_start, threshold_pct))"""))
+        c.execute(text("CREATE UNIQUE INDEX "
+                       "uq_alerts_tenant_budget_period_threshold ON alerts "
+                       "(tenant_id, budget_id, period_start, threshold_pct)"))
+        c.execute(text("INSERT INTO alerts (tenant_id,budget_id,"
+                       "period_start,threshold_pct,spent_usd) VALUES "
+                       "('acme',1,'2027-01-01',50,0.5)"))
+    engine.dispose()
+    t = pg()  # init: migration under advisory lock
+    pg()      # rerun safe
+    budgets = t.list_budgets(tenant_id=None)
+    assert sorted((b["tenant_id"], float(b["limit_usd"]))
+                  for b in budgets) == [("acme", 5.0), ("default", 9.0)]
+    assert t.spending("project", "production",
+                      tenant_id="default")["requests"] == 1
+    from app.store import _unique_sets
+    engine = create_engine(URL)
+    with engine.connect() as conn:
+        assert conn.execute(text(
+            "SELECT COUNT(*) FROM information_schema.columns "
+            "WHERE column_name='tenant_id' AND is_nullable='YES' AND "
+            "table_name IN ('usage_logs','budgets','budget_reservations',"
+            "'alerts')")).scalar() == 0
+        assert conn.execute(text(
+            "SELECT budget_id FROM alerts")).scalar() == 2  # repointed
+        for table, cols in (
+                ("usage_logs", ("tenant_id", "project_id", "user_id",
+                                "idempotency_key")),
+                ("usage_logs", ("reservation_id",)),
+                ("alerts", ("tenant_id", "budget_id", "period_start",
+                            "threshold_pct")),
+                ("budgets", ("tenant_id", "scope", "scope_id", "period"))):
+            covering = [n for n, cc, _ in _unique_sets(engine, conn, table)
+                        if cc == cols]
+            assert len(covering) == 1, (table, cols, covering)
+    engine.dispose()

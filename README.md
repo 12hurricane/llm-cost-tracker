@@ -305,3 +305,32 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: principals are env-configured (no DB
   membership tables, key rotation/revocation UI), MCP is trusted
   local stdio only and not tenant-authorized — do not network-expose.
+
+## v0.5.1 — tenant isolation hardening
+
+- **PostgreSQL same-project tenant tests**: identical `project_id`
+  (and service-level `user_id`/idempotency key) in two tenants verified
+  isolated on PostgreSQL — usage, spending, budgets, alerts,
+  reservations/settlement — plus a real v0.5 predecessor-schema
+  migration test on PostgreSQL.
+- **`tenant_id` NOT NULL everywhere**: migration backfills NULLs to
+  `default`, then enforces NOT NULL on upgraded databases too
+  (PostgreSQL `SET NOT NULL`; SQLite table rebuild preserving data
+  and plain indexes). Fresh databases already had it from the model.
+- **Budget uniqueness**: one budget per
+  `(tenant_id, scope, scope_id, period)`, unique in the DB.
+  `set_budget` / `POST /budgets` now upserts (re-setting updates the
+  limit) instead of creating ambiguous duplicates. Migration
+  collapses pre-existing duplicates keeping the most recently set
+  row and repointing its alerts.
+- **No duplicate unique indexes**: migration creates a unique index
+  only when no equivalent constraint/index exists, and drops the
+  redundant plain indexes v0.5 created beside fresh-DB constraints
+  (usage idempotency, reservation, alerts).
+- **Migration lock**: `create_all` + migration run under an
+  in-process lock and, on PostgreSQL, a session advisory lock, so
+  simultaneous workers cannot race DDL. Alert lookup now also
+  predicates on `tenant_id`.
+- Honest limits unchanged: env-configured principals (no DB
+  membership tables, key rotation/revocation), no composite
+  tenant foreign keys, MCP trusted local stdio only.

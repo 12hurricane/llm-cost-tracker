@@ -202,11 +202,27 @@ class CostTracker:
         if period not in ("daily", "monthly"):
             raise ValueError("period must be 'daily' or 'monthly'")
         limit_usd = validate_money(limit_usd, "limit_usd", allow_zero=False)
-        with self._sessions() as s:
-            b = Budget(tenant_id=tenant_id, scope=scope, scope_id=scope_id, period=period,
-                       limit_usd=limit_usd, hard_limit=hard_limit)
-            s.add(b); s.commit()
-            return self._budget_dict(b)
+        # Upsert: one budget per tenant+scope+period (unique in DB);
+        # setting it again updates the limit instead of duplicating.
+        for _attempt in range(2):
+            try:
+                with self._sessions() as s:
+                    b = s.scalar(select(Budget).where(
+                        Budget.tenant_id == tenant_id, Budget.scope == scope,
+                        Budget.scope_id == scope_id,
+                        Budget.period == period).with_for_update())
+                    if b is None:
+                        b = Budget(tenant_id=tenant_id, scope=scope,
+                                   scope_id=scope_id, period=period,
+                                   limit_usd=limit_usd, hard_limit=hard_limit)
+                        s.add(b)
+                    else:
+                        b.limit_usd = limit_usd; b.hard_limit = hard_limit
+                    s.commit()
+                    return self._budget_dict(b)
+            except IntegrityError:
+                continue  # concurrent insert won; retry as update
+        raise RuntimeError("set_budget conflicted twice; retry")
 
     def list_budgets(self, tenant_id="default"):
         # tenant_id=None: explicit admin/global view.
@@ -575,6 +591,7 @@ class CostTracker:
             period_start = self._period_start(b)
             for t in ALERT_THRESHOLDS:
                 if pct < t or s.scalar(select(Alert).where(
+                        Alert.tenant_id == b.tenant_id,
                         Alert.budget_id == b.id,
                         Alert.period_start == period_start,
                         Alert.threshold_pct == t)):
