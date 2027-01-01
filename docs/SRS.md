@@ -26,7 +26,7 @@ Objective: estimate, monitor, record and control LLM API cost across providers (
 | FR-14 | Usage history | Done |
 
 ## Lifecycle
-Estimate → reserve (spent + active reservations + estimate ≤ hard limit, atomic; pins pricing_version) → provider call → settle with actual usage priced at the pinned version, in a single transaction with alerts (missing usage: release + error, never invent actual) → alerts evaluated. Provider failure releases reservation. Re-settling a settled reservation returns the original log (idempotent).
+Estimate → reserve (spent + active reservations + estimate ≤ hard limit, atomic; pins pricing_version) → provider call → settle with actual usage priced at the pinned version, in a single transaction with alerts (missing usage: retain hold as reconciliation_required + UsageUnknownError, never invent actual or release as free) → alerts evaluated. Provider failure releases reservation. Re-settling a settled reservation returns the original log (idempotent).
 
 ## Non-functional
 No provider API keys stored; Decimal money; transaction safety (in-process lock + PostgreSQL `SELECT … FOR UPDATE` on budget rows); automated tests; provider-independent core; clear errors.

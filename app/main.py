@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from .pricing import UnknownModelError
 from .service import BudgetExceededError, CostTracker
 
-app = FastAPI(title="LLM Cost Tracker", version="0.1.0")
+app = FastAPI(title="LLM Cost Tracker", version="0.2.0")
 tracker = CostTracker()
 
 
@@ -15,8 +15,8 @@ class EstimateIn(BaseModel):
     provider: str
     model: str
     prompt: str = ""
-    expected_output_tokens: int = 0
-    input_tokens: int | None = None
+    expected_output_tokens: int = Field(default=0, ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
 
 
 class UsageIn(BaseModel):

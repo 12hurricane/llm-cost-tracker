@@ -109,3 +109,22 @@ Accounting-correctness fixes from technical review:
 - Hard limits are enforced on the reserve/SDK path. Direct `POST /usage`
   and MCP `log_llm_usage` are usage *ingestion* (recording spend that
   already happened), not pre-request enforcement.
+
+## v0.2.0 — P0 accounting fixes
+
+- **Missing usage ≠ free**: if the provider succeeds but usage cannot be
+  read, the SDK raises `UsageUnknownError` and retains the reservation as
+  `reconciliation_required` (still counts against budgets, not releasable)
+  until settled with real usage. Provider failure still releases.
+- **Negative/non-finite money rejected** at the service layer: pricing
+  rates, budget limits (positive, daily|monthly), reservation/estimate
+  amounts and token counts.
+- **Period-aware alerts**: unique `(budget_id, period_start, threshold_pct)`
+  — monthly alerts reset each period; concurrent alerts cannot duplicate.
+- **Release row-lock**: `release_reservation` uses `SELECT … FOR UPDATE`
+  and only allows `reserved → released`.
+- **Scoped idempotency**: keys are unique per `(project_id, user_id, key)`;
+  reusing a scoped key with a different payload is a conflict.
+- Honest limit: a hard limit caps *reserved/estimated* spend pre-request;
+  actual output can exceed the estimate, so reserve with a conservative
+  `expected_output_tokens`. No auth yet — do not expose publicly.

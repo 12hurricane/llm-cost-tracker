@@ -35,6 +35,10 @@ class PricingVersionRow(Base):
 
 class UsageLog(Base):
     __tablename__ = "usage_logs"
+    # Idempotency keys are scoped to the caller: two projects may reuse
+    # the same key without colliding (NULL keys stay distinct).
+    __table_args__ = (UniqueConstraint("project_id", "user_id", "idempotency_key",
+                                       name="uq_usage_logs_scoped_idempotency"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(String(50), index=True)
     model: Mapped[str] = mapped_column(String(100), index=True)
@@ -53,7 +57,7 @@ class UsageLog(Base):
     # Idempotency: one usage log per reservation / per caller-supplied key.
     # Unique in the DB, so a retried settlement cannot double-count spend.
     reservation_id: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True)
-    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True, unique=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
@@ -91,8 +95,13 @@ class BudgetReservation(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    # One alert per budget + period + threshold: monthly alerts reset
+    # each period, and concurrent settlements cannot duplicate them.
+    __table_args__ = (UniqueConstraint("budget_id", "period_start", "threshold_pct",
+                                       name="uq_alerts_budget_period_threshold"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     budget_id: Mapped[int] = mapped_column(Integer, index=True)
+    period_start: Mapped[date] = mapped_column(Date, default=date.today, index=True)
     threshold_pct: Mapped[int] = mapped_column(Integer)     # 50 | 80 | 100
     spent_usd: Mapped[Decimal] = mapped_column(Numeric(18, 8))
     created_at: Mapped[datetime] = mapped_column(
@@ -105,6 +114,7 @@ _ADDED_COLUMNS = {
     "usage_logs": {"reservation_id": "INTEGER", "idempotency_key": "VARCHAR(200)"},
     "budget_reservations": {"provider": "VARCHAR(50)", "model": "VARCHAR(100)",
                             "pricing_version": "INTEGER"},
+    "alerts": {"period_start": "DATE"},
 }
 
 
@@ -120,12 +130,33 @@ def _migrate(engine):
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
         # Unique indexes enforce idempotency also on migrated tables
         # (NULLs stay distinct, so unkeyed logs are unaffected).
-        for idx, table, col in (
-                ("uq_usage_logs_reservation_id", "usage_logs", "reservation_id"),
-                ("uq_usage_logs_idempotency_key", "usage_logs", "idempotency_key")):
-            if insp.has_table(table):
-                conn.execute(text(
-                    f"CREATE UNIQUE INDEX IF NOT EXISTS {idx} ON {table} ({col})"))
+        if insp.has_table("usage_logs"):
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_reservation_id "
+                "ON usage_logs (reservation_id)"))
+            # v0.2: idempotency scoped to caller; drop the old global index.
+            conn.execute(text("DROP INDEX IF EXISTS uq_usage_logs_idempotency_key"))
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_scoped_idempotency "
+                "ON usage_logs (project_id, user_id, idempotency_key)"))
+        if insp.has_table("alerts"):
+            # Backfill period_start from created_at, dedupe, then enforce.
+            rows = conn.execute(text(
+                "SELECT id, budget_id, threshold_pct, period_start, created_at "
+                "FROM alerts ORDER BY id")).fetchall()
+            seen = set()
+            for rid, bid, thr, pstart, created in rows:
+                if pstart is None:
+                    pstart = str(created)[:10] if created else date.today().isoformat()
+                    conn.execute(text("UPDATE alerts SET period_start=:p WHERE id=:i"),
+                                 {"p": pstart, "i": rid})
+                key = (bid, str(pstart)[:10], thr)
+                if key in seen:
+                    conn.execute(text("DELETE FROM alerts WHERE id=:i"), {"i": rid})
+                seen.add(key)
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_budget_period_threshold "
+                "ON alerts (budget_id, period_start, threshold_pct)"))
 
 
 def make_session_factory(database_url: str | None = None):

@@ -13,6 +13,17 @@ No API key is handled or stored by this wrapper.
 from .service import CostTracker
 
 
+class UsageUnknownError(RuntimeError):
+    """Provider succeeded (may have billed) but usage could not be read.
+    The reservation is retained as reconciliation_required; settle it via
+    tracker.settle_reservation(reservation_id, ...) once usage is known.
+    The provider response is attached as .response."""
+    def __init__(self, message, reservation_id, response=None):
+        super().__init__(message)
+        self.reservation_id = reservation_id
+        self.response = response
+
+
 def extract_usage(response) -> dict:
     """Normalise OpenAI/Groq usage shapes (dict or SDK object)."""
     usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
@@ -30,7 +41,12 @@ def extract_usage(response) -> dict:
     if details is not None:
         cached = (details.get("cached_tokens") if isinstance(details, dict)
                   else getattr(details, "cached_tokens", 0)) or 0
-    return {"input_tokens": int(input_tokens or 0), "output_tokens": int(output_tokens or 0),
+    if input_tokens is None or output_tokens is None:
+        raise ValueError("Provider usage is missing token counts; actual cost unknown.")
+    values = (input_tokens, output_tokens, cached)
+    if any(isinstance(v, bool) or int(v) != v or int(v) < 0 for v in values):
+        raise ValueError("Provider usage token counts are invalid; actual cost unknown.")
+    return {"input_tokens": int(input_tokens), "output_tokens": int(output_tokens),
             "cached_input_tokens": int(cached)}
 
 
@@ -54,10 +70,18 @@ class TrackedClient:
             pricing_version=estimate["pricing_version"])
         try:
             response = provider_call()
-            usage = extract_usage(response)
         except Exception:
-            self.tracker.release_reservation(reservation["id"])  # failed call: hold freed
+            self.tracker.release_reservation(reservation["id"])  # provider failed: hold freed
             raise
+        try:
+            usage = extract_usage(response)
+        except Exception as e:
+            # Provider succeeded and may have billed: do NOT release.
+            self.tracker.mark_reconciliation_required(reservation["id"], str(e))
+            raise UsageUnknownError(
+                f"Provider request succeeded but usage is unknown; reservation "
+                f"{reservation['id']} retained for reconciliation.",
+                reservation["id"], response=response) from e
         self.last_log = self.tracker.settle_reservation(
             reservation["id"], self.provider, self.model,
             estimated_input_tokens=estimate["estimated_input_tokens"],

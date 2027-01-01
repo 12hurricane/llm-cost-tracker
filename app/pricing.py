@@ -48,6 +48,17 @@ class UnknownModelError(ValueError):
     pass
 
 
+def validate_rate(value, name):
+    """Finite, non-negative Decimal rate; rejects negative/NaN/Infinity."""
+    try:
+        rate = Decimal(str(value))
+    except Exception:
+        raise ValueError(f"{name} must be a number.")
+    if not rate.is_finite() or rate < 0:
+        raise ValueError(f"{name} must be finite and non-negative.")
+    return rate
+
+
 def _to_version(row: PricingVersionRow) -> PricingVersion:
     return PricingVersion(
         provider=row.provider, model=row.model, version=row.version,
@@ -126,6 +137,12 @@ class PricingStore:
                     cached_input_per_1m=None, effective_from=None) -> PricingVersion:
         """Append a new version (persisted first, then cached). Old versions
         are never edited or deleted."""
+        input_per_1m = validate_rate(input_per_1m, "input_per_1m")
+        output_per_1m = validate_rate(output_per_1m, "output_per_1m")
+        if cached_input_per_1m is not None:
+            cached_input_per_1m = validate_rate(cached_input_per_1m, "cached_input_per_1m")
+        if not provider or not model:
+            raise ValueError("provider and model are required.")
         with self._lock:
             for _attempt in range(3):  # retry if a concurrent add took the number
                 self._refresh()
@@ -134,10 +151,9 @@ class PricingStore:
                 new = PricingVersion(
                     provider=provider, model=model,
                     version=(max(existing) + 1 if existing else 1),
-                    input_per_1m=Decimal(str(input_per_1m)),
-                    output_per_1m=Decimal(str(output_per_1m)),
-                    cached_input_per_1m=(Decimal(str(cached_input_per_1m))
-                                         if cached_input_per_1m is not None else None),
+                    input_per_1m=input_per_1m,
+                    output_per_1m=output_per_1m,
+                    cached_input_per_1m=cached_input_per_1m,
                     effective_from=effective_from or date.today(),
                 )
                 if self._sessions is None:

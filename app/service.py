@@ -3,7 +3,7 @@
 Decisions implemented: SDK-wrapper tracking (see sdk.py), manual versioned
 pricing, soft + hard budget limits (hard enforced pre-request).
 """
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -22,6 +22,22 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
+def validate_money(value, name, allow_zero=True) -> Decimal:
+    """Finite Decimal; negative/NaN/Infinity can never bypass a budget."""
+    try:
+        amount = Decimal(str(value))
+    except Exception:
+        raise ValueError(f"{name} must be a number.")
+    if not amount.is_finite() or amount < 0 or (not allow_zero and amount == 0):
+        raise ValueError(f"{name} must be finite and {'non-negative' if allow_zero else 'positive'}.")
+    return amount
+
+
+def validate_tokens(*counts):
+    if any(not isinstance(c, int) or isinstance(c, bool) or c < 0 for c in counts):
+        raise ValueError("Token counts must be non-negative integers.")
+
+
 class CostTracker:
     def __init__(self, session_factory=None, pricing: PricingStore | None = None):
         self._sessions = session_factory or make_session_factory()
@@ -32,6 +48,8 @@ class CostTracker:
     # ---- R1: estimation -------------------------------------------------
     def estimate(self, provider, model, prompt="", expected_output_tokens=0,
                  input_tokens=None) -> dict:
+        validate_tokens(expected_output_tokens,
+                        *( () if input_tokens is None else (input_tokens,)))
         price = self.pricing.current(provider, model)
         if input_tokens is None:
             est = estimate_tokens(prompt, model)
@@ -56,14 +74,22 @@ class CostTracker:
         budget enforcement happens pre-request via reserve_budget/SDK, a
         direct log records spend that already happened. With an
         idempotency_key, a retry returns the original log, never a copy."""
+        validate_tokens(input_tokens, output_tokens, cached_input_tokens)
+        if estimated_cost is not None:
+            estimated_cost = validate_money(estimated_cost, "estimated_cost")
         price = self.pricing.current(provider, model)
         actual = calculate_cost(price, input_tokens, output_tokens, cached_input_tokens)
         try:
             with self._sessions() as s:
                 if idempotency_key is not None:
                     existing = s.scalar(select(UsageLog).where(
+                        UsageLog.project_id == project_id,
+                        UsageLog.user_id == user_id,
                         UsageLog.idempotency_key == idempotency_key))
                     if existing is not None:
+                        self._check_idempotent_payload(
+                            existing, provider, model, input_tokens, output_tokens,
+                            cached_input_tokens)
                         return self._finish_log(self._log_dict(existing),
                                                 existing.actual_cost, estimated_cost)
                 row = UsageLog(
@@ -82,6 +108,8 @@ class CostTracker:
             # Concurrent retry with the same key won; return its log.
             with self._sessions() as s:
                 existing = s.scalar(select(UsageLog).where(
+                    UsageLog.project_id == project_id,
+                    UsageLog.user_id == user_id,
                     UsageLog.idempotency_key == idempotency_key))
                 if existing is None:
                     raise
@@ -89,6 +117,16 @@ class CostTracker:
                                         existing.actual_cost, estimated_cost)
         result["alerts_triggered"] = alerts
         return self._finish_log(result, actual, estimated_cost)
+
+    @staticmethod
+    def _check_idempotent_payload(existing, provider, model, input_tokens,
+                                  output_tokens, cached_input_tokens):
+        """Same scoped key + different payload = conflict, not silent reuse."""
+        if (existing.provider, existing.model, existing.input_tokens,
+                existing.output_tokens, existing.cached_input_tokens) != (
+                provider, model, input_tokens, output_tokens, cached_input_tokens):
+            raise ValueError(
+                "idempotency_key already used for a different usage record.")
 
     @staticmethod
     def _finish_log(result, actual, estimated_cost):
@@ -137,9 +175,12 @@ class CostTracker:
     def set_budget(self, scope, scope_id, limit_usd, period="monthly", hard_limit=False) -> dict:
         if scope not in ("project", "user"):
             raise ValueError("scope must be 'project' or 'user'")
+        if period not in ("daily", "monthly"):
+            raise ValueError("period must be 'daily' or 'monthly'")
+        limit_usd = validate_money(limit_usd, "limit_usd", allow_zero=False)
         with self._sessions() as s:
             b = Budget(scope=scope, scope_id=scope_id, period=period,
-                       limit_usd=Decimal(str(limit_usd)), hard_limit=hard_limit)
+                       limit_usd=limit_usd, hard_limit=hard_limit)
             s.add(b); s.commit()
             return self._budget_dict(b)
 
@@ -152,21 +193,25 @@ class CostTracker:
         return {"id": b.id, "scope": b.scope, "scope_id": b.scope_id, "period": b.period,
                 "limit_usd": str(b.limit_usd), "hard_limit": b.hard_limit}
 
+    @staticmethod
+    def _period_start(budget: Budget, now=None) -> date:
+        today = (now or datetime.now(timezone.utc)).date()
+        return today.replace(day=1) if budget.period == "monthly" else today
+
     def _spent_in_period(self, s, budget: Budget) -> Decimal:
         col = UsageLog.project_id if budget.scope == "project" else UsageLog.user_id
-        now = datetime.now(timezone.utc)
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        if budget.period == "monthly":
-            start = start.replace(day=1)
+        start = datetime.combine(self._period_start(budget),
+                                 datetime.min.time(), tzinfo=timezone.utc)
         total = s.scalar(select(func.coalesce(func.sum(UsageLog.actual_cost), 0))
                          .where(col == budget.scope_id, UsageLog.created_at >= start))
         return Decimal(str(total))
 
     def _reserved_in_period(self, s, budget):
         col = BudgetReservation.project_id if budget.scope=="project" else BudgetReservation.user_id
-        now=datetime.now(timezone.utc); start=now.replace(hour=0,minute=0,second=0,microsecond=0)
-        if budget.period=="monthly": start=start.replace(day=1)
-        total=s.scalar(select(func.coalesce(func.sum(BudgetReservation.amount_usd),0)).where(col==budget.scope_id,BudgetReservation.status=="reserved",BudgetReservation.created_at>=start))
+        start = datetime.combine(self._period_start(budget),
+                                 datetime.min.time(), tzinfo=timezone.utc)
+        # reconciliation_required holds still count: provider may have billed.
+        total=s.scalar(select(func.coalesce(func.sum(BudgetReservation.amount_usd),0)).where(col==budget.scope_id,BudgetReservation.status.in_(("reserved","reconciliation_required")),BudgetReservation.created_at>=start))
         return Decimal(str(total))
 
     def reserve_budget(self, project_id="default", user_id="default", estimated_cost=0,
@@ -176,7 +221,7 @@ class CostTracker:
         rows on PostgreSQL for multi-process safety (SQLite ignores FOR UPDATE).
         Pins provider/model/pricing_version: settlement prices actual usage
         with exactly that version, even if pricing changes mid-request."""
-        est = Decimal(str(estimated_cost))
+        est = validate_money(estimated_cost, "estimated_cost")
         if provider is not None and model is not None and pricing_version is None:
             pricing_version = self.pricing.current(provider, model).version
         if pricing_version is not None:
@@ -200,11 +245,35 @@ class CostTracker:
                     "pricing_version": pricing_version}
 
     def release_reservation(self, reservation_id) -> dict:
+        """reserved -> released only, row-locked (SELECT..FOR UPDATE on
+        PostgreSQL) so release cannot race settlement in another process.
+        A reconciliation_required hold is NOT releasable here: the provider
+        may have billed; settle it once usage is known."""
         with self._reserve_lock, self._sessions() as s:
-            r = s.get(BudgetReservation, reservation_id)
+            r = s.scalar(select(BudgetReservation).where(
+                BudgetReservation.id == reservation_id).with_for_update())
             if r is None: raise ValueError("reservation not found")
-            if r.status == "reserved": r.status = "released"; s.commit()
+            if r.status == "reserved":
+                r.status = "released"; s.commit()
+            elif r.status != "released":
+                raise ValueError(
+                    f"reservation is {r.status}; only a reserved hold can be released")
             return {"id": r.id, "status": r.status, "amount_usd": str(r.amount_usd)}
+
+    def mark_reconciliation_required(self, reservation_id, reason="") -> dict:
+        """Provider succeeded but usage is unknown: retain the hold (it
+        still counts against budgets) until settled with real usage.
+        Never release it as if the request were free."""
+        with self._reserve_lock, self._sessions() as s:
+            r = s.scalar(select(BudgetReservation).where(
+                BudgetReservation.id == reservation_id).with_for_update())
+            if r is None: raise ValueError("reservation not found")
+            if r.status == "reserved":
+                r.status = "reconciliation_required"; s.commit()
+            elif r.status != "reconciliation_required":
+                raise ValueError(f"reservation already {r.status}")
+            return {"id": r.id, "status": r.status,
+                    "amount_usd": str(r.amount_usd), "reason": reason}
 
     def settle_reservation(self, reservation_id, provider, model, input_tokens,
                            output_tokens, cached_input_tokens=0,
@@ -214,6 +283,7 @@ class CostTracker:
         at all (no intermediate 'settling' state, no crash window leaving a
         log without a settled reservation or vice versa).
 
+        Also settles a reconciliation_required hold once usage is known.
         Idempotent: settling an already-settled reservation returns the
         original log and records nothing new; the unique
         usage_logs.reservation_id constraint enforces this in the DB too.
@@ -230,7 +300,7 @@ class CostTracker:
                     result = self._log_dict(log)
                     result["reservation"] = {"id": r.id, "status": "settled"}
                     return self._finish_log(result, log.actual_cost, estimated_cost)
-                if r.status != "reserved":
+                if r.status not in ("reserved", "reconciliation_required"):
                     raise ValueError(f"reservation already {r.status}")
                 if r.provider is not None and (r.provider, r.model) != (provider, model):
                     raise ValueError(
@@ -275,7 +345,7 @@ class CostTracker:
     def check_budget(self, project_id="default", user_id="default",
                      estimated_cost=None) -> dict:
         """Pre-request check. Hard limit + estimate over limit => blocked."""
-        est = Decimal(str(estimated_cost)) if estimated_cost is not None else Decimal(0)
+        est = validate_money(estimated_cost, "estimated_cost") if estimated_cost is not None else Decimal(0)
         checks = []
         with self._sessions() as s:
             budgets = list(s.scalars(select(Budget).where(
@@ -302,7 +372,7 @@ class CostTracker:
         return result
 
     def _evaluate_budgets(self, s, project_id, user_id):
-        """Record 50/80/100% alerts once per budget+threshold (soft limits)."""
+        """Record 50/80/100% alerts once per budget+period+threshold."""
         triggered = []
         budgets = list(s.scalars(select(Budget).where(
             ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
@@ -312,12 +382,23 @@ class CostTracker:
             if not b.limit_usd:
                 continue
             pct = float(spent / b.limit_usd * 100)
+            period_start = self._period_start(b)
             for t in ALERT_THRESHOLDS:
-                if pct >= t and not s.scalar(select(Alert).where(
-                        Alert.budget_id == b.id, Alert.threshold_pct == t)):
-                    s.add(Alert(budget_id=b.id, threshold_pct=t, spent_usd=spent))
-                    triggered.append({"budget_id": b.id, "scope": b.scope,
-                                      "scope_id": b.scope_id, "threshold_pct": t,
-                                      "spent_usd": str(spent), "limit_usd": str(b.limit_usd)})
+                if pct < t or s.scalar(select(Alert).where(
+                        Alert.budget_id == b.id,
+                        Alert.period_start == period_start,
+                        Alert.threshold_pct == t)):
+                    continue
+                try:  # savepoint: a concurrent alert must not abort settlement
+                    with s.begin_nested():
+                        s.add(Alert(budget_id=b.id, period_start=period_start,
+                                    threshold_pct=t, spent_usd=spent))
+                        s.flush()
+                except IntegrityError:
+                    continue
+                triggered.append({"budget_id": b.id, "scope": b.scope,
+                                  "scope_id": b.scope_id, "threshold_pct": t,
+                                  "period_start": period_start.isoformat(),
+                                  "spent_usd": str(spent), "limit_usd": str(b.limit_usd)})
         s.flush()  # caller commits: alerts are atomic with the usage log
         return triggered

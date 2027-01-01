@@ -8,6 +8,9 @@ QUANT = Decimal("0.00000001")  # 8dp: per-request costs are fractions of a cent
 
 def calculate_cost(pricing: PricingVersion, input_tokens: int, output_tokens: int,
                    cached_input_tokens: int = 0) -> Decimal:
+    for rate in (pricing.input_per_1m, pricing.output_per_1m, pricing.cached_input_per_1m):
+        if rate is not None and (not rate.is_finite() or rate < 0):
+            raise ValueError("Pricing rates must be finite and non-negative.")
     if min(input_tokens, output_tokens, cached_input_tokens) < 0:
         raise ValueError("Token counts cannot be negative.")
     if cached_input_tokens > input_tokens:
