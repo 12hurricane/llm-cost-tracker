@@ -145,7 +145,11 @@ Accounting-correctness fixes from technical review:
   require the **admin** key (403 for user keys, 401 for missing/invalid);
   other endpoints accept either; `/health` is open. Constant-time key
   comparison; keys come from the environment, never stored. With neither
-  variable set auth is disabled (local/demo only).
+  variable set auth **fails closed** (503 on protected endpoints);
+  unauthenticated local development requires the explicit opt-in
+  `LLM_COST_TRACKER_AUTH_DISABLED=true` (configured keys win over it).
+  `docker-compose.yml` requires `POSTGRES_PASSWORD` and both API keys
+  from the environment — no default secrets are shipped.
 - **Stale reservation recovery**: `GET /reservations/stale` (admin) lists
   unresolved holds older than a threshold; `POST
   /reservations/recovery/sweep` flags stale `reserved` holds as
@@ -156,3 +160,21 @@ Accounting-correctness fixes from technical review:
   explicit confirmation + reason.
 - Honest limit: keys are shared per role, not per project/user ownership;
   MCP server is a local stdio tool and is not behind this auth.
+
+## v0.3.1 — fail-closed auth + recovery pagination
+
+- **Fail-closed auth**: missing API keys no longer disable auth.
+  Protected endpoints return 503 until keys are configured, unless
+  `LLM_COST_TRACKER_AUTH_DISABLED=true` is set explicitly for local
+  development (configured keys always win over the flag).
+- **Docker secrets**: compose requires `POSTGRES_PASSWORD`,
+  `LLM_COST_TRACKER_API_KEY` and `LLM_COST_TRACKER_ADMIN_API_KEY`
+  from the environment (`.env`, never committed); no hardcoded
+  database password. API waits for the DB healthcheck; data persists
+  in a named volume.
+- **Recovery pagination/atomicity**: the sweep selects stale
+  `reserved` holds only, in `batch_size` batches, row-locked and
+  conditionally transitioned in one transaction — already-flagged
+  holds cannot starve later ones, and a concurrent settle cannot
+  abort the batch. Repeat while `has_more`; listing supports
+  `limit`/`offset`. Still never auto-releases.

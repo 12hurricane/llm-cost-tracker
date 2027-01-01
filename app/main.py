@@ -4,9 +4,11 @@ Auth: set LLM_COST_TRACKER_API_KEY (user role) and/or
 LLM_COST_TRACKER_ADMIN_API_KEY (admin role) in the environment, then send
 `X-API-Key: <key>`. Pricing updates, budget creation and reservation
 recovery require the ADMIN key; other endpoints accept either key.
-/health stays open. If neither variable is set, auth is disabled
-(local/demo mode only — do not expose publicly). Keys are compared in
-constant time and never stored.
+/health stays open. FAIL-CLOSED: if neither key is set, protected
+endpoints return 503 unless LLM_COST_TRACKER_AUTH_DISABLED=true is set
+explicitly (local development only — never in production; configured
+keys always win over the flag). Keys are compared in constant time and
+never stored.
 """
 import hmac
 import os
@@ -18,16 +20,22 @@ from pydantic import BaseModel, Field
 from .pricing import UnknownModelError
 from .service import BudgetExceededError, CostTracker
 
-app = FastAPI(title="LLM Cost Tracker", version="0.3.0")
+app = FastAPI(title="LLM Cost Tracker", version="0.3.1")
 tracker = CostTracker()
 
 
+def _auth_explicitly_disabled() -> bool:
+    return os.getenv("LLM_COST_TRACKER_AUTH_DISABLED", "").strip().lower() in (
+        "1", "true", "yes")
+
+
 def _role_for_key(key: str | None) -> str | None:
-    """'admin' | 'user' | None (invalid) | 'disabled' (no keys configured)."""
+    """'admin' | 'user' | None (invalid) | 'disabled' (explicit dev mode)
+    | 'unconfigured' (no keys and no explicit opt-out: fail closed)."""
     admin = os.getenv("LLM_COST_TRACKER_ADMIN_API_KEY") or None
     user = os.getenv("LLM_COST_TRACKER_API_KEY") or None
     if admin is None and user is None:
-        return "disabled"
+        return "disabled" if _auth_explicitly_disabled() else "unconfigured"
     if key:
         if admin and hmac.compare_digest(key, admin):
             return "admin"
@@ -36,18 +44,25 @@ def _role_for_key(key: str | None) -> str | None:
     return None
 
 
-def require_user(x_api_key: str | None = Header(default=None)):
-    if _role_for_key(x_api_key) is None:
+def _require(role: str | None, admin_only: bool):
+    if role == "unconfigured":
+        raise HTTPException(
+            503, "API auth is not configured: set LLM_COST_TRACKER_API_KEY "
+                 "and/or LLM_COST_TRACKER_ADMIN_API_KEY (or, for local "
+                 "development only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
+    if role is None:
         raise HTTPException(401, "missing or invalid X-API-Key")
+    if admin_only and role == "user":
+        raise HTTPException(403, "admin API key required")
+    # admin, user (non-admin routes), or explicit dev-mode disabled
+
+
+def require_user(x_api_key: str | None = Header(default=None)):
+    _require(_role_for_key(x_api_key), admin_only=False)
 
 
 def require_admin(x_api_key: str | None = Header(default=None)):
-    role = _role_for_key(x_api_key)
-    if role is None:
-        raise HTTPException(401, "missing or invalid X-API-Key")
-    if role == "user":
-        raise HTTPException(403, "admin API key required")
-    # role admin or disabled (no keys configured: local/demo mode)
+    _require(_role_for_key(x_api_key), admin_only=True)
 
 
 
@@ -189,16 +204,20 @@ class ReconcileIn(BaseModel):
 
 
 @app.get("/reservations/stale", dependencies=[Depends(require_admin)])
-def stale_reservations(older_than_seconds: float = 3600):
+def stale_reservations(older_than_seconds: float = 3600,
+                       limit: int = 100, offset: int = 0):
     """Unresolved holds past the threshold. Listing changes nothing."""
-    return _guard(lambda: tracker.list_stale_reservations(older_than_seconds))
+    return _guard(lambda: tracker.list_stale_reservations(
+        older_than_seconds, limit=limit, offset=offset))
 
 
 @app.post("/reservations/recovery/sweep", dependencies=[Depends(require_admin)])
-def recovery_sweep(older_than_seconds: float = 3600):
-    """Flag stale holds reconciliation_required. Never auto-releases:
-    the provider may already have billed."""
-    return _guard(lambda: tracker.flag_stale_reservations(older_than_seconds))
+def recovery_sweep(older_than_seconds: float = 3600, batch_size: int = 100):
+    """Flag one atomic batch of stale holds reconciliation_required;
+    repeat while has_more. Never auto-releases: the provider may
+    already have billed."""
+    return _guard(lambda: tracker.flag_stale_reservations(
+        older_than_seconds, batch_size=batch_size))
 
 
 @app.post("/reservations/{reservation_id}/reconcile",

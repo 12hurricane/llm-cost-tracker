@@ -29,7 +29,7 @@ Objective: estimate, monitor, record and control LLM API cost across providers (
 Estimate → reserve (spent + active reservations + estimate ≤ hard limit, atomic; pins pricing_version) → provider call → settle with actual usage priced at the pinned version, in a single transaction with alerts (missing usage: retain hold as reconciliation_required + UsageUnknownError, never invent actual or release as free) → alerts evaluated. Provider failure releases reservation. Re-settling a settled reservation returns the original log (idempotent).
 
 ## Non-functional
-REST API-key auth (user/admin roles, admin-only pricing/budgets/recovery) when keys are configured; stale reservations are flagged reconciliation_required and never auto-released (provider may have billed), reconciled manually by settle or confirmed-not-billed release; no provider API keys stored; Decimal money; transaction safety (in-process lock + PostgreSQL `SELECT … FOR UPDATE` on budget rows); automated tests; provider-independent core; clear errors.
+REST API-key auth (user/admin roles, admin-only pricing/budgets/recovery) fail-closed when keys are missing (503; explicit LLM_COST_TRACKER_AUTH_DISABLED=true local-dev opt-in only); stale reservations are flagged reconciliation_required and never auto-released (provider may have billed), reconciled manually by settle or confirmed-not-billed release; no provider API keys stored; Decimal money; transaction safety (in-process lock + PostgreSQL `SELECT … FOR UPDATE` on budget rows); automated tests; provider-independent core; clear errors.
 
 ## Exclusions (v1)
 Image/audio/video, payments, full invoice reconciliation, enterprise billing, universal providers, streaming.

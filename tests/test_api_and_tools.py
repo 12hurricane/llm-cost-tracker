@@ -9,7 +9,11 @@ def fresh():
     return CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
 
 
-def test_api_flow():
+def test_api_flow(monkeypatch):
+    # explicit local-dev opt-in; auth fails closed without keys/flag
+    monkeypatch.delenv('LLM_COST_TRACKER_API_KEY', raising=False)
+    monkeypatch.delenv('LLM_COST_TRACKER_ADMIN_API_KEY', raising=False)
+    monkeypatch.setenv('LLM_COST_TRACKER_AUTH_DISABLED', 'true')
     main.tracker = fresh()
     c = TestClient(main.app)
     assert c.get("/health").json()["status"] == "ok"

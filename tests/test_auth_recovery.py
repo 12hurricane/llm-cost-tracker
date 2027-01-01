@@ -53,12 +53,48 @@ def test_pricing_and_budgets_are_admin_only(client):
         "input_tokens": 100}).status_code == 200
 
 
-def test_auth_disabled_when_no_keys_configured(monkeypatch):
+def test_auth_fails_closed_when_no_keys_configured(monkeypatch):
     monkeypatch.delenv("LLM_COST_TRACKER_API_KEY", raising=False)
     monkeypatch.delenv("LLM_COST_TRACKER_ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_COST_TRACKER_AUTH_DISABLED", raising=False)
     main.tracker = fresh()
     c = TestClient(main.app)
-    assert c.get("/models").status_code == 200  # local/demo mode, documented
+    assert c.get("/health").status_code == 200
+    # fail closed: no silent public admin/user access
+    assert c.get("/models").status_code == 503
+    assert c.post("/pricing", json={
+        "provider": "groq", "model": "llama-3.1-8b-instant",
+        "input_per_1m": "0.06", "output_per_1m": "0.09"}).status_code == 503
+    assert c.get("/reservations/stale").status_code == 503
+
+
+def test_auth_disabled_only_with_explicit_dev_flag(monkeypatch):
+    monkeypatch.delenv("LLM_COST_TRACKER_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_COST_TRACKER_ADMIN_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED", "true")
+    main.tracker = fresh()
+    c = TestClient(main.app)
+    assert c.get("/models").status_code == 200  # explicit local dev mode
+
+
+def test_configured_keys_win_over_disabled_flag(monkeypatch):
+    monkeypatch.setenv("LLM_COST_TRACKER_API_KEY", "user-key-test")
+    monkeypatch.setenv("LLM_COST_TRACKER_ADMIN_API_KEY", "admin-key-test")
+    monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED", "true")
+    main.tracker = fresh()
+    c = TestClient(main.app)
+    assert c.get("/models").status_code == 401
+    assert c.get("/models", headers=USER).status_code == 200
+
+
+def test_docker_compose_requires_secrets_and_wires_auth():
+    import pathlib
+    compose = pathlib.Path("docker-compose.yml").read_text()
+    assert "${LLM_COST_TRACKER_API_KEY:?" in compose
+    assert "${LLM_COST_TRACKER_ADMIN_API_KEY:?" in compose
+    assert "${POSTGRES_PASSWORD:?" in compose
+    assert "POSTGRES_PASSWORD: costtracker" not in compose
+    assert "costtracker:costtracker@" not in compose
 
 
 def _age(tracker, reservation_id, seconds):
@@ -146,3 +182,37 @@ def test_recovery_endpoints_admin_only(client):
         "input_tokens": 1000, "output_tokens": 0})
     assert rec.status_code == 200
     assert rec.json()["reservation"]["status"] == "settled"
+
+
+def test_sweep_pagination_no_starvation_and_atomic_batch():
+    t = fresh()
+    # One already-flagged hold must not occupy every sweep batch.
+    first = t.reserve_budget("demo", "tariq", "0.001",
+                             provider="groq", model="llama-3.1-8b-instant")
+    _age(t, first["id"], 7200)
+    t.mark_reconciliation_required(first["id"])
+    ids = []
+    for _ in range(5):
+        r = t.reserve_budget("demo", "tariq", "0.001",
+                             provider="groq", model="llama-3.1-8b-instant")
+        _age(t, r["id"], 7200)
+        ids.append(r["id"])
+    seen = []
+    for _ in range(10):  # batches of 2 must reach every hold
+        out = t.flag_stale_reservations(3600, batch_size=2)
+        assert out["auto_released"] == 0
+        assert len(out["flagged_ids"]) <= 2
+        seen += out["flagged_ids"]
+        if not out["has_more"]:
+            break
+    assert sorted(seen) == sorted(ids)  # none starved, none duplicated
+    assert out["remaining_reserved_stale"] == 0
+    # listing paginates over all 6 unresolved holds
+    page1 = t.list_stale_reservations(3600, limit=4, offset=0)
+    page2 = t.list_stale_reservations(3600, limit=4, offset=4)
+    assert len(page1) == 4 and len(page2) == 2
+    assert {r["id"] for r in page1}.isdisjoint(r["id"] for r in page2)
+    with pytest.raises(ValueError):
+        t.flag_stale_reservations(3600, batch_size=0)
+    with pytest.raises(ValueError):
+        t.list_stale_reservations(float("inf"))

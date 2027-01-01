@@ -6,7 +6,7 @@ pricing, soft + hard budget limits (hard enforced pre-request).
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .cost import calculate_cost
@@ -300,15 +300,27 @@ class CostTracker:
                 "created_at": created.isoformat() if created else None,
                 "age_seconds": age}
 
-    def list_stale_reservations(self, older_than_seconds=3600, limit=100,
-                                now=None) -> list:
-        """Unresolved holds (reserved / reconciliation_required) older
-        than the threshold: e.g. a crash after reserving, or provider
-        success with unknown usage. Listing never changes state."""
+    @staticmethod
+    def _validate_stale_args(older_than_seconds, limit=None, offset=0):
+        import math
         if (not isinstance(older_than_seconds, (int, float))
                 or isinstance(older_than_seconds, bool)
+                or not math.isfinite(older_than_seconds)
                 or older_than_seconds < 0):
-            raise ValueError("older_than_seconds must be non-negative")
+            raise ValueError("older_than_seconds must be finite and non-negative")
+        if limit is not None and (not isinstance(limit, int)
+                                  or isinstance(limit, bool)
+                                  or not 1 <= limit <= 1000):
+            raise ValueError("limit/batch_size must be an integer in 1..1000")
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+
+    def list_stale_reservations(self, older_than_seconds=3600, limit=100,
+                                offset=0, now=None) -> list:
+        """Unresolved holds (reserved / reconciliation_required) older
+        than the threshold, oldest first, paginated by limit/offset.
+        Listing never changes state."""
+        self._validate_stale_args(older_than_seconds, limit, offset)
         ref = now or datetime.now(timezone.utc)
         from datetime import timedelta
         cutoff = ref - timedelta(seconds=older_than_seconds)
@@ -317,25 +329,58 @@ class CostTracker:
                 BudgetReservation.status.in_(
                     ("reserved", "reconciliation_required")),
                 BudgetReservation.created_at <= cutoff)
-                .order_by(BudgetReservation.created_at).limit(limit)))
+                .order_by(BudgetReservation.created_at, BudgetReservation.id)
+                .limit(limit).offset(offset)))
             return [self._reservation_dict(r, ref) for r in rows]
 
-    def flag_stale_reservations(self, older_than_seconds=3600, now=None) -> dict:
-        """Recovery sweep: stale `reserved` holds become
-        `reconciliation_required` so an operator reconciles them.
-        NEVER auto-releases: the provider may already have billed, so
-        freeing the hold would falsely restore budget."""
-        stale = self.list_stale_reservations(older_than_seconds, now=now)
-        flagged = []
-        for item in stale:
-            if item["status"] == "reserved":
-                self.mark_reconciliation_required(
-                    item["id"], reason="stale reservation flagged by recovery sweep")
-                item = {**item, "status": "reconciliation_required"}
-                flagged.append(item["id"])
-        return {"flagged_ids": flagged,
-                "stale": [self._get_reservation(i["id"], now) for i in stale],
-                "auto_released": 0}
+    def flag_stale_reservations(self, older_than_seconds=3600, batch_size=100,
+                                now=None) -> dict:
+        """Recovery sweep, one ATOMIC batch: select stale `reserved`
+        holds only (already-flagged reconciliation_required holds never
+        occupy the batch, so repeated sweeps cannot starve later holds),
+        row-lock them, flag them, and commit once. A concurrent settle
+        either commits first (row no longer reserved, skipped by the
+        conditional update) or waits on the lock — it cannot abort the
+        batch halfway. Repeat while `has_more` is true.
+        NEVER auto-releases: the provider may already have billed."""
+        self._validate_stale_args(older_than_seconds, batch_size)
+        ref = now or datetime.now(timezone.utc)
+        from datetime import timedelta
+        cutoff = ref - timedelta(seconds=older_than_seconds)
+        with self._reserve_lock, self._sessions() as s:
+            rows = list(s.scalars(select(BudgetReservation).where(
+                BudgetReservation.status == "reserved",
+                BudgetReservation.created_at <= cutoff)
+                .order_by(BudgetReservation.created_at, BudgetReservation.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)))
+            ids = [r.id for r in rows]
+            flagged_ids = []
+            if ids:
+                # Conditional transition: only rows still `reserved` move.
+                result = s.execute(update(BudgetReservation).where(
+                    BudgetReservation.id.in_(ids),
+                    BudgetReservation.status == "reserved")
+                    .values(status="reconciliation_required"))
+                if result.rowcount == len(ids):
+                    flagged_ids = ids
+                else:  # some raced away; report only those that moved
+                    s.flush()
+                    flagged_ids = list(s.scalars(select(BudgetReservation.id).where(
+                        BudgetReservation.id.in_(ids),
+                        BudgetReservation.status == "reconciliation_required")))
+            remaining = s.scalar(select(func.count(BudgetReservation.id)).where(
+                BudgetReservation.status == "reserved",
+                BudgetReservation.created_at <= cutoff)) or 0
+            stale = [self._reservation_dict(r, ref) for r in rows
+                     if r.id in set(flagged_ids)]
+            for item in stale:
+                item["status"] = "reconciliation_required"
+            s.commit()  # whole batch: one transaction
+        return {"flagged_ids": flagged_ids, "stale": stale,
+                "auto_released": 0, "batch_size": batch_size,
+                "remaining_reserved_stale": int(remaining),
+                "has_more": int(remaining) > 0}
 
     def _get_reservation(self, reservation_id, now=None) -> dict:
         with self._sessions() as s:
