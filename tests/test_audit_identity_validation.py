@@ -69,8 +69,9 @@ def test_audit_actor_strict_and_unsafe_row_identity_withheld():
 def test_stored_unsafe_audit_identity_never_returned():
     sessions, k = _setup()
     with sessions() as s:  # row written before identity validation
-        s.add(ApiKeyAuditEvent(
-            event_type="created", key_id=k["key_id"], tenant_id=HEADER,
+        s.add(ApiKeyAuditEvent(sequence=999, prev_hash='a'*64,
+            event_hash='b'*64,
+                        event_type="created", key_id=k["key_id"], tenant_id=HEADER,
             principal_id=HEADER, role="user", actor_id=HEADER,
             detail=json.dumps({"rotated_from": "secretvalue"})))
         s.commit()
