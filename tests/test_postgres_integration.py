@@ -1047,3 +1047,118 @@ def test_pg_historical_key_metadata_withheld(pg):
     assert meta["key_id"] == "[withheld]"
     assert fake not in json.dumps(meta)
     assert fake not in json.dumps(apikeys.list_audit_events(factory))
+
+
+def test_pg_sdk_provider_failure_lifecycle(pg):
+    """SDK failure lifecycle on real PostgreSQL, persisted-state checks.
+
+    Ambiguous failures (generic HTTP statuses incl. 400/401/403/404/
+    422/429/408/409/5xx, timeout, reset) retain the hold as
+    reconciliation_required; only ProviderRejectedError / trusted
+    not_billed=True releases; settlement failure retains; a retained
+    hold then settles exactly once. State is read back through fresh
+    engines/sessions, not the SDK's own tracker."""
+    from app.sdk import (ProviderOutcomeUnknownError, ProviderRejectedError,
+                         TrackedClient, UsageUnknownError)
+
+    class StatusError(RuntimeError):
+        def __init__(self, code):
+            super().__init__(f"HTTP {code}")
+            self.status_code = code
+
+    pg().set_budget("project", "p", "10", hard_limit=True)
+
+    def client(tracker=None):
+        return TrackedClient(tracker or pg(), "openai", "gpt-4o-mini",
+                             project_id="p", user_id="u")
+
+    def rows(sql, **params):
+        engine = create_engine(URL)  # independent engine/session
+        try:
+            with engine.connect() as c:
+                return c.execute(text(sql), params).all()
+        finally:
+            engine.dispose()
+
+    def status_of(rid):
+        return rows("SELECT status FROM budget_reservations WHERE id=:i",
+                    i=rid)[0][0]
+
+    def reserved():
+        checks = pg().check_budget("p", "u")["checks"]
+        return sum(Decimal(c["reserved_usd"]) for c in checks)
+
+    def usage_count():
+        return rows("SELECT count(*) FROM usage_logs")[0][0]
+
+    # Positive control: successful call settles, hold freed, one log.
+    resp = {"usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+    assert client().call(lambda: resp, prompt="hi") is resp
+    assert reserved() == 0 and usage_count() == 1
+
+    # Ambiguous: every generic status + timeout/reset retains the hold.
+    ambiguous = [StatusError(c) for c in
+                 (400, 401, 403, 404, 422, 429, 408, 409, 500, 503)]
+    ambiguous += [TimeoutError("read timed out"),
+                  ConnectionResetError("reset by peer")]
+    retained = []
+    for exc in ambiguous:
+        before = reserved()
+        with pytest.raises(ProviderOutcomeUnknownError) as err:
+            client().call(lambda e=exc: (_ for _ in ()).throw(e),
+                          prompt="hello", expected_output_tokens=1000)
+        rid = err.value.reservation_id
+        assert err.value.original is exc
+        assert status_of(rid) == "reconciliation_required"
+        assert reserved() > before  # budget hold still counts
+        with pytest.raises(ValueError):  # not releasable as if free
+            pg().release_reservation(rid)
+        retained.append(rid)
+    assert usage_count() == 1  # no phantom usage from failures
+
+    # Recovery: settle one retained hold; re-settle is idempotent
+    # (same log, no duplicate usage / double settlement).
+    log = pg().settle_reservation(retained[0], "openai", "gpt-4o-mini",
+                                  100, 10)
+    assert status_of(retained[0]) == "settled" and usage_count() == 2
+    again = pg().settle_reservation(retained[0], "openai", "gpt-4o-mini",
+                                    100, 10)
+    assert again["id"] == log["id"] and usage_count() == 2
+    # Another retained hold releases only via confirmed-not-billed.
+    out = pg().reconcile_reservation(
+        retained[1], "release_confirmed_not_billed",
+        confirm_not_billed=True, reason="provider confirmed no charge")
+    assert out["status"] == "released"
+    assert status_of(retained[1]) == "released"
+
+    # Confirmed rejections release: ProviderRejectedError and the
+    # trusted not_billed=True marker. Hold removed, no usage logged.
+    not_billed = RuntimeError("rejected by provider")
+    not_billed.not_billed = True
+    for exc in (ProviderRejectedError("invalid request"), not_billed):
+        before = reserved()
+        with pytest.raises(type(exc)):
+            client().call(lambda e=exc: (_ for _ in ()).throw(e),
+                          prompt="hello", expected_output_tokens=1000)
+        assert reserved() == before and usage_count() == 2
+        latest = rows("SELECT status FROM budget_reservations "
+                      "ORDER BY id DESC LIMIT 1")[0][0]
+        assert latest == "released"
+
+    # Settlement failure after provider success: hold retained, then
+    # recoverable exactly once through a fresh tracker.
+    tracker = pg()
+    real_settle = tracker.settle_reservation
+    tracker.settle_reservation = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("db write failed"))
+    before = reserved()
+    with pytest.raises(UsageUnknownError) as err:
+        client(tracker).call(lambda: resp, prompt="hi")
+    rid = err.value.reservation_id
+    assert status_of(rid) == "reconciliation_required"
+    assert reserved() > before and usage_count() == 2
+    tracker.settle_reservation = real_settle
+    log = pg().settle_reservation(rid, "openai", "gpt-4o-mini", 100, 10)
+    assert status_of(rid) == "settled" and usage_count() == 3
+    again = pg().settle_reservation(rid, "openai", "gpt-4o-mini", 100, 10)
+    assert again["id"] == log["id"] and usage_count() == 3

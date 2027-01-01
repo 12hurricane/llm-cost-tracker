@@ -736,3 +736,8 @@ or corrupted row with any other key_id is returned as `[withheld]`.
 - Migration note: callers that relied on generic exceptions freeing the
   hold must now signal confirmed rejections explicitly; unmarked
   failures are treated as possibly billed, by design.
+- The full SDK failure lifecycle (ambiguous statuses/timeout/reset
+  retain, confirmed rejection releases, settlement failure retains,
+  retained hold settles exactly once) is covered on real PostgreSQL
+  with persisted-state assertions
+  (`test_pg_sdk_provider_failure_lifecycle`), not only on SQLite.
