@@ -25,7 +25,7 @@ from sqlalchemy import create_engine, text
 
 from app.service import BudgetExceededError, CostTracker
 from app.store import Base, BudgetReservation, make_session_factory
-from pg_test_safety import validate_test_database_url
+from pg_test_safety import validate_test_database_url, verified_engine
 
 URL = os.getenv("TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.postgres
@@ -41,8 +41,9 @@ if not URL:
 @pytest.fixture()
 def pg():
     """Clean schema + factory for independent trackers (own engine each)."""
-    validate_test_database_url(URL)  # opt-in + test-db name, before DROP
-    engine = create_engine(URL)
+    # Opt-in + host allowlist + test-db name + least-privilege live
+    # role, all verified before any DROP (tests/pg_test_safety.py).
+    engine = verified_engine(URL, create_engine)
     assert engine.dialect.name == "postgresql", "not a PostgreSQL URL"
     Base.metadata.drop_all(engine)
     # Also drop legacy objects a migration test may have left behind.
@@ -55,7 +56,7 @@ def pg():
         return CostTracker(session_factory=make_session_factory(URL))
 
     yield new_tracker
-    engine = create_engine(URL)
+    engine = verified_engine(URL, create_engine)
     Base.metadata.drop_all(engine)
     engine.dispose()
 
