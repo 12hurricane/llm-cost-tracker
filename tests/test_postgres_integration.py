@@ -982,8 +982,18 @@ def test_pg_audit_metadata_allowlist(pg):
             with pytest.raises(ValueError):
                 apikeys._audit(s, event_type, row, "ops", detail)
         s.rollback()
+    # Exact key-id format + safe identity formats on PostgreSQL too.
+    for bad in ("secretvalue", "password123"):
+        with pytest.raises(ValueError):
+            apikeys._validate_detail("rotated", {"rotated_to": bad})
+    with pytest.raises(ValueError):
+        apikeys.create_api_key(
+            factory, tenant_id="acme",
+            principal_id="Authorization: Basic dXNlcjpwYXNz",
+            role="user", projects=["production"], created_by="ops")
     rot = apikeys.rotate_api_key(factory, k["key_id"], created_by="ops")
     events = apikeys.list_audit_events(factory)
     assert k["api_key"] not in json.dumps(events)
     assert rot["api_key"] not in json.dumps(events)
+    assert "Authorization: Basic" not in json.dumps(events)
     assert {"rotated_to": rot["key_id"]} in [e["detail"] for e in events]

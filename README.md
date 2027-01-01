@@ -685,3 +685,13 @@ implementation, then regression tests.
   are rejected under any field name — never truncated or partially
   sanitised — and stored detail failing the schema is withheld on
   read.
+
+
+Audit identity validation: detail `rotated_to`/`rotated_from` values must be
+exactly the generated public key-id format (16 lowercase hex chars);
+arbitrary strings are rejected. Principal, tenant, project and actor ids
+must match a safe identifier format (letters/digits/`._@+-`, max 128 chars),
+enforced for database keys, environment principals and legacy keys, so
+header-shaped values (e.g. `Authorization: Basic ...`) cannot enter the
+audit trail. Pre-validation stored values that fail today's format are
+withheld on read, never returned.

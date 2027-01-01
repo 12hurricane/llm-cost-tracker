@@ -55,6 +55,23 @@ class Principal:
 
 def _hash(key): return hashlib.sha256(key.encode()).hexdigest()
 
+# Safe identity format for principal/tenant/project ids. These values
+# are stored verbatim in audit rows and returned by admin endpoints,
+# so they must never be able to carry a credential or header value:
+# no spaces, colons, slashes or other header/payload punctuation, no
+# lct_ credential prefix, and no 64-hex hash-shaped value. A single
+# "*" is allowed only where the caller explicitly permits wildcard
+# (admin scope); it is never a valid named identity.
+IDENTITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")
+def valid_identity(value, allow_wildcard=False):
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    if allow_wildcard and v == "*":
+        return True
+    return bool(IDENTITY_RE.match(v)) and not v.lower().startswith("lct_") \
+        and not re.fullmatch(r"[0-9a-fA-F]{64}", v)
+
 class AuthConfigError(ValueError):
     """Invalid principal configuration; fail closed, never grant access."""
 
@@ -82,18 +99,25 @@ def _principals_cached(raw):
         if not isinstance(pid, str) or not pid.strip():
             raise AuthConfigError("principal id must be a non-empty string")
         pid = pid.strip()  # normalise BEFORE duplicate/wildcard checks
+        if not valid_identity(pid):
+            raise AuthConfigError("principal id must be a safe identifier "
+                                  "(letters/digits/._@+-, max 128 chars)")
         if role not in ("user", "admin"):
             raise AuthConfigError(f"principal {pid!r} has invalid role; must be 'user' or 'admin'")
         if (not isinstance(projects, list)
                 or any(not isinstance(x, str) or not x.strip() for x in projects)):
             raise AuthConfigError(f"principal {pid!r} projects must be a list of unique non-empty strings")
         projects = [x.strip() for x in projects]  # " * " -> "*" before checks
+        if any(not valid_identity(x, allow_wildcard=True) for x in projects):
+            raise AuthConfigError(f"principal {pid!r} projects must be safe identifiers")
         if len(set(projects)) != len(projects):
             raise AuthConfigError(f"principal {pid!r} projects must be a list of unique non-empty strings")
         tenant = e.get("tenant_id", "default")
         if not isinstance(tenant, str) or not tenant.strip():
             raise AuthConfigError(f"principal {pid!r} tenant_id must be a non-empty string")
         tenant = tenant.strip()  # " * " -> "*" before wildcard checks
+        if not valid_identity(tenant, allow_wildcard=True):
+            raise AuthConfigError(f"principal {pid!r} tenant_id must be a safe identifier")
         if role == "user" and tenant == "*":
             raise AuthConfigError(
                 f"principal {pid!r} is a user: wildcard tenant '*' is not "
@@ -131,25 +155,27 @@ def configured():
 
 def _legacy_tenant():
     tenant = os.getenv("LLM_COST_TRACKER_TENANT_ID", "default").strip()
-    if not tenant or tenant == "*":
+    if not tenant or tenant == "*" or not valid_identity(tenant):
         raise AuthConfigError(
-            "LLM_COST_TRACKER_TENANT_ID must be a named tenant; "
-            "wildcard '*' would grant the legacy user key global access")
+            "LLM_COST_TRACKER_TENANT_ID must be a named tenant with a "
+            "safe identifier format; wildcard '*' would grant the "
+            "legacy user key global access")
     return tenant
 
 def _legacy_user_id():
     uid = os.getenv("LLM_COST_TRACKER_USER_ID", "default").strip()
-    if not uid:
-        raise AuthConfigError("LLM_COST_TRACKER_USER_ID must be non-empty")
+    if not uid or not valid_identity(uid):
+        raise AuthConfigError("LLM_COST_TRACKER_USER_ID must be a safe identifier")
     return uid
 
 def _legacy_user_projects():
     projects = tuple(p.strip() for p in os.getenv(
         "LLM_COST_TRACKER_USER_PROJECTS", "default").split(",") if p.strip())
-    if "*" in projects:
+    if "*" in projects or any(not valid_identity(p) for p in projects):
         raise AuthConfigError(
-            "LLM_COST_TRACKER_USER_PROJECTS must list explicit projects; "
-            "wildcard '*' would grant the legacy user key global access")
+            "LLM_COST_TRACKER_USER_PROJECTS must list explicit projects "
+            "with safe identifier formats; wildcard '*' would grant the "
+            "legacy user key global access")
     return projects
 
 def _validate_credential_uniqueness(principals):

@@ -14,7 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 import time
 
-from .auth import Principal
+from .auth import Principal, valid_identity
 from .store import ApiKey, ApiKeyAuditEvent
 
 PREFIX = "lct_"
@@ -43,6 +43,18 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
     projects = [x.strip() for x in projects]
     if len(set(projects)) != len(projects):
         raise ValueError("projects must be unique non-empty strings")
+    # Identity fields are stored verbatim (incl. audit rows): only a
+    # safe identifier format may enter, so a header/credential value
+    # such as "Authorization: Basic ..." can never be persisted.
+    if not valid_identity(tenant_id, allow_wildcard=True):
+        raise ValueError("tenant_id must be a safe identifier "
+                         "(letters/digits/._@+-, max 128 chars)")
+    if not valid_identity(principal_id):
+        raise ValueError("principal_id must be a safe identifier "
+                         "(letters/digits/._@+-, max 128 chars)")
+    if any(not valid_identity(x, allow_wildcard=True) for x in projects):
+        raise ValueError("projects must be safe identifiers "
+                         "(letters/digits/._@+-, max 128 chars)")
     if role == "user":
         if tenant_id == "*":
             raise ValueError("user keys cannot have wildcard tenant '*'")
@@ -78,9 +90,13 @@ _AUDIT_EVENT_TYPES = ("created", "revoked", "rotated",
 # Anything else — unknown fields, nested objects, wrong types,
 # secret/hash/header-shaped values — is rejected outright, never
 # truncated or partially sanitised.
-# Generated ids are 16 hex chars; allow legacy id shapes too, but
-# never a dotted secret, an lct_ credential, or a 64-hex hash.
-_KEY_ID_RE = re.compile(r"^(?!lct_)[A-Za-z0-9_-]{1,32}$")
+# Detail key_id values must be EXACTLY the generated public format
+# (secrets.token_hex(8) = 16 lowercase hex chars). Arbitrary strings
+# such as "secretvalue" are not proven public ids and are rejected.
+_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+# The audit row's own key_id column may still reference a pre-existing
+# stored row id; that column only accepts a safe identifier shape.
+_ROW_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _AUTH_FAIL_REASONS = ("wrong_secret", "revoked", "expired",
                       "invalid_role", "invalid_scope")
 _DETAIL_SCHEMA = {
@@ -119,13 +135,13 @@ def _validate_detail(event_type, detail):
                 f"audit detail for {event_type} requires {k!r}")
     return dict(detail)
 
-def _reject_secret_shaped(name, value):
+def _reject_secret_shaped(name, value, allow_wildcard=False):
     """Identity fields (actor/tenant/principal) are stored verbatim,
-    so refuse credential-shaped values there too."""
-    low = value.lower()
-    if "lct_" in low or low.startswith("bearer ") \
-            or re.fullmatch(r"[0-9a-f]{64}", low):
-        raise ValueError(f"audit {name} must not be credential-shaped")
+    so only the safe identifier format may enter the audit trail:
+    header-shaped values ("Authorization: Basic ...", "Bearer ..."),
+    credentials and hashes all fail the format check."""
+    if not valid_identity(value, allow_wildcard=allow_wildcard):
+        raise ValueError(f"audit {name} must be a safe identifier")
 
 def _audit(s, event_type, row, actor_id, detail=None):
     """Append one audit event in the caller's transaction (v0.8).
@@ -137,13 +153,21 @@ def _audit(s, event_type, row, actor_id, detail=None):
         raise ValueError("audit row role must be 'user' or 'admin'")
     actor = actor_id.strip() if isinstance(actor_id, str) else ""
     detail = _validate_detail(event_type, detail)
-    _reject_secret_shaped("actor_id", actor)
-    _reject_secret_shaped("tenant_id", row.tenant_id.strip())
-    _reject_secret_shaped("principal_id", row.principal_id.strip())
+    _reject_secret_shaped("actor_id", actor or "admin")
+    # New keys are validated at creation, so row identities are safe.
+    # A pre-validation row could still carry an unsafe value: never
+    # copy it into the trail (store "[withheld]"), but do not block
+    # revocation/auth-failure auditing for such a row.
+    def stored(value, allow_wildcard=False):
+        v = value.strip() if isinstance(value, str) else ""
+        return v if valid_identity(v, allow_wildcard=allow_wildcard) \
+            else "[withheld]"
     s.add(ApiKeyAuditEvent(
-        event_type=event_type, key_id=row.key_id.strip(),
-        tenant_id=row.tenant_id.strip(),
-        principal_id=row.principal_id.strip(), role=row.role,
+        event_type=event_type,
+        key_id=row.key_id.strip() if isinstance(row.key_id, str)
+        and _ROW_KEY_ID_RE.match(row.key_id.strip()) else "[withheld]",
+        tenant_id=stored(row.tenant_id, allow_wildcard=True),
+        principal_id=stored(row.principal_id), role=row.role,
         actor_id=actor or "admin", detail=json.dumps(detail)))
 
 
@@ -160,6 +184,9 @@ def _meta(row):
             "active": row.revoked_at is None and (row.expires_at is None or _aware(row.expires_at) > _now())}
 
 def _new_row(tenant_id, principal_id, role, projects, expires_at, created_by):
+    created_by = created_by.strip() if isinstance(created_by, str) else ""
+    if not valid_identity(created_by or "admin"):
+        raise ValueError("created_by must be a safe identifier")
     key_id = secrets.token_hex(8)
     secret = secrets.token_urlsafe(32)
     row = ApiKey(key_id=key_id, key_hash=_hash(secret), tenant_id=tenant_id,
@@ -234,7 +261,11 @@ def _rotate_once(sessions, key_id, created_by="admin"):
                                   _aware(old.expires_at), created_by)
         s.add(row)
         _audit(s, "rotated", old, created_by, {"rotated_to": row.key_id})
-        _audit(s, "created", row, created_by, {"rotated_from": key_id})
+        # rotated_from is optional and must be exact-format; a
+        # pre-existing nonconforming id is omitted rather than
+        # recorded (the rotated event on the old row keeps the chain).
+        _audit(s, "created", row, created_by,
+               {"rotated_from": key_id} if _KEY_ID_RE.match(key_id) else {})
         s.commit(); s.refresh(row)
         out = _meta(row)
     out["api_key"] = plaintext
@@ -304,7 +335,10 @@ def principal_for_db_key(sessions, presented):
                          if isinstance(x, str) and x.strip())
         principal_id = row.principal_id.strip() \
             if isinstance(row.principal_id, str) else ""
-        if not principal_id:
+        if not principal_id or not valid_identity(principal_id) \
+                or not valid_identity(tenant, allow_wildcard=True) \
+                or any(not valid_identity(x, allow_wildcard=True)
+                       for x in projects):
             return fail("invalid_scope")
         if row.role == "user" and (not tenant or tenant == "*" or "*" in projects):
             return fail("invalid_scope")
@@ -356,9 +390,18 @@ def list_audit_events(sessions, tenant_id=None, key_id=None,
                     e.event_type, json.loads(e.detail or "{}"))
             except Exception:
                 return {}
-        return [{"id": e.id, "event_type": e.event_type, "key_id": e.key_id,
-                 "tenant_id": e.tenant_id, "principal_id": e.principal_id,
-                 "role": e.role, "actor_id": e.actor_id,
+        def safe_identity(value, allow_wildcard=False):
+            # Rows written before identity validation must not return
+            # a stored header/credential-shaped value either.
+            v = value.strip() if isinstance(value, str) else ""
+            return v if valid_identity(v, allow_wildcard=allow_wildcard) \
+                else "[withheld]"
+        return [{"id": e.id, "event_type": e.event_type,
+                 "key_id": e.key_id if isinstance(e.key_id, str)
+                 and _ROW_KEY_ID_RE.match(e.key_id.strip()) else "[withheld]",
+                 "tenant_id": safe_identity(e.tenant_id, allow_wildcard=True),
+                 "principal_id": safe_identity(e.principal_id),
+                 "role": e.role, "actor_id": safe_identity(e.actor_id),
                  "detail": safe_detail(e),
                  "created_at": _aware(e.created_at).isoformat()
                  if e.created_at else None}
