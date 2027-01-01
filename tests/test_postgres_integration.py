@@ -961,3 +961,29 @@ def test_pg_rate_limit_cleanup_scope_aware(pg, monkeypatch):
     ratelimit.hit(factory, "admin_key_ops", "ops2", now=now)
     ratelimit.hit(factory, "auth_fail", "198.51.100.8", now=now)
     assert buckets()[("admin_key_ops", 3600 * 1000)] == 2
+
+
+def test_pg_audit_metadata_allowlist(pg):
+    """Secret under a harmless audit field name is rejected on
+    PostgreSQL too; legitimate lifecycle metadata still records."""
+    from sqlalchemy import select as sa_select
+    from app import apikeys
+    from app.store import ApiKey
+    factory = pg().session_factory
+    k = apikeys.create_api_key(factory, tenant_id="acme",
+                               principal_id="alice", role="user",
+                               projects=["production"], created_by="ops")
+    with factory() as s:
+        row = s.scalar(sa_select(ApiKey))
+        for event_type, detail in (
+                ("auth_failed", {"reason": k["api_key"]}),
+                ("created", {"note": k["api_key"]}),
+                ("rotated", {"rotated_to": {"x": k["api_key"]}})):
+            with pytest.raises(ValueError):
+                apikeys._audit(s, event_type, row, "ops", detail)
+        s.rollback()
+    rot = apikeys.rotate_api_key(factory, k["key_id"], created_by="ops")
+    events = apikeys.list_audit_events(factory)
+    assert k["api_key"] not in json.dumps(events)
+    assert rot["api_key"] not in json.dumps(events)
+    assert {"rotated_to": rot["key_id"]} in [e["detail"] for e in events]

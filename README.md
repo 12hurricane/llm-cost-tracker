@@ -678,3 +678,10 @@ implementation, then regression tests.
   boundary (up to 2× the limit briefly); admins remain global root
   credentials; MCP remains single-principal local stdio (its
   credential is operator-configured, not network-facing).
+- **Audit metadata allowlist.** API-key audit `detail` is a strict
+  per-event allowlist (`rotated_to`/`rotated_from` public key ids,
+  `auth_failed` reason enum; everything else empty). Unknown fields,
+  nested values, wrong types and secret/hash/header-shaped values
+  are rejected under any field name — never truncated or partially
+  sanitised — and stored detail failing the schema is withheld on
+  read.

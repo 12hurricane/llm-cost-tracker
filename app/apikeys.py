@@ -7,7 +7,7 @@ the public key_id + hmac.compare_digest avoids timing oracles.
 Revocation/rotation are single conditional UPDATEs, so concurrent
 operations cannot both succeed and a revoked key fails on the very
 next request (no auth cache)."""
-import hashlib, hmac, json, secrets
+import hashlib, hmac, json, re, secrets
 from datetime import datetime, timezone
 
 from sqlalchemy import select, update
@@ -70,36 +70,81 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
 
 _AUDIT_EVENT_TYPES = ("created", "revoked", "rotated",
                       "auth_succeeded", "auth_failed")
-_FORBIDDEN_DETAIL_KEYS = ("secret", "hash", "token", "password",
-                          "api_key", "credential")
+# Strict per-event metadata allowlist. Key-name filtering is NOT
+# enough: a secret can hide under a harmless name ({"reason":
+# "lct_..."}), so only these fields, with these value shapes, may
+# ever enter the append-only trail. "key_id" values must be the
+# public 16-hex id; "reason" must be one of the fixed enums below.
+# Anything else — unknown fields, nested objects, wrong types,
+# secret/hash/header-shaped values — is rejected outright, never
+# truncated or partially sanitised.
+# Generated ids are 16 hex chars; allow legacy id shapes too, but
+# never a dotted secret, an lct_ credential, or a 64-hex hash.
+_KEY_ID_RE = re.compile(r"^(?!lct_)[A-Za-z0-9_-]{1,32}$")
+_AUTH_FAIL_REASONS = ("wrong_secret", "revoked", "expired",
+                      "invalid_role", "invalid_scope")
+_DETAIL_SCHEMA = {
+    "created": {"rotated_from": "key_id"},      # optional
+    "revoked": {},
+    "rotated": {"rotated_to": "key_id"},        # required
+    "auth_succeeded": {},
+    "auth_failed": {"reason": "reason"},        # required
+}
+_DETAIL_REQUIRED = {"rotated": ("rotated_to",),
+                    "auth_failed": ("reason",)}
 
-def _check_detail(detail):
-    """v0.8.1: detail is safe metadata only. Reject secret-shaped
-    keys at any depth so a future caller cannot leak a credential
-    into the append-only trail by accident."""
-    if isinstance(detail, dict):
-        for k, v in detail.items():
-            if any(f in str(k).lower() for f in _FORBIDDEN_DETAIL_KEYS):
-                raise ValueError(f"audit detail must not contain {k!r}")
-            _check_detail(v)
-    elif isinstance(detail, (list, tuple)):
-        for v in detail:
-            _check_detail(v)
+def _validate_detail(event_type, detail):
+    """Return the validated detail dict or raise ValueError."""
+    if detail is None:
+        detail = {}
+    if not isinstance(detail, dict):
+        raise ValueError("audit detail must be an object")
+    schema = _DETAIL_SCHEMA[event_type]
+    for k, v in detail.items():
+        if k not in schema:
+            raise ValueError(
+                f"audit detail must not contain {k!r}: "
+                f"not allowed for {event_type} events")
+        if not isinstance(v, str):
+            raise ValueError(f"audit detail {k!r} must be a string")
+        if schema[k] == "key_id" and not _KEY_ID_RE.match(v):
+            raise ValueError(
+                f"audit detail {k!r} must be a public key_id")
+        if schema[k] == "reason" and v not in _AUTH_FAIL_REASONS:
+            raise ValueError(
+                f"audit detail {k!r} must be a known failure reason")
+    for k in _DETAIL_REQUIRED.get(event_type, ()):
+        if k not in detail:
+            raise ValueError(
+                f"audit detail for {event_type} requires {k!r}")
+    return dict(detail)
+
+def _reject_secret_shaped(name, value):
+    """Identity fields (actor/tenant/principal) are stored verbatim,
+    so refuse credential-shaped values there too."""
+    low = value.lower()
+    if "lct_" in low or low.startswith("bearer ") \
+            or re.fullmatch(r"[0-9a-f]{64}", low):
+        raise ValueError(f"audit {name} must not be credential-shaped")
 
 def _audit(s, event_type, row, actor_id, detail=None):
     """Append one audit event in the caller's transaction (v0.8).
-    Detail is safe metadata only — never the secret or its hash."""
+    Detail is allowlisted metadata only — never the secret, its
+    hash, or an authorization header, under any field name."""
     if event_type not in _AUDIT_EVENT_TYPES:
         raise ValueError(f"unknown audit event_type {event_type!r}")
     if row.role not in ("user", "admin"):
         raise ValueError("audit row role must be 'user' or 'admin'")
     actor = actor_id.strip() if isinstance(actor_id, str) else ""
-    _check_detail(detail or {})
+    detail = _validate_detail(event_type, detail)
+    _reject_secret_shaped("actor_id", actor)
+    _reject_secret_shaped("tenant_id", row.tenant_id.strip())
+    _reject_secret_shaped("principal_id", row.principal_id.strip())
     s.add(ApiKeyAuditEvent(
         event_type=event_type, key_id=row.key_id.strip(),
         tenant_id=row.tenant_id.strip(),
         principal_id=row.principal_id.strip(), role=row.role,
-        actor_id=actor or "admin", detail=json.dumps(detail or {})))
+        actor_id=actor or "admin", detail=json.dumps(detail)))
 
 
 def _meta(row):
@@ -303,10 +348,18 @@ def list_audit_events(sessions, tenant_id=None, key_id=None,
             q = q.where(ApiKeyAuditEvent.key_id == key_id.strip())
         if event_type and event_type.strip():
             q = q.where(ApiKeyAuditEvent.event_type == event_type.strip())
+        def safe_detail(e):
+            # Defence in depth for rows written before the allowlist:
+            # never return stored metadata that fails today's schema.
+            try:
+                return _validate_detail(
+                    e.event_type, json.loads(e.detail or "{}"))
+            except Exception:
+                return {}
         return [{"id": e.id, "event_type": e.event_type, "key_id": e.key_id,
                  "tenant_id": e.tenant_id, "principal_id": e.principal_id,
                  "role": e.role, "actor_id": e.actor_id,
-                 "detail": json.loads(e.detail or "{}"),
+                 "detail": safe_detail(e),
                  "created_at": _aware(e.created_at).isoformat()
                  if e.created_at else None}
                 for e in s.scalars(q.limit(limit))]
