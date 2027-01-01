@@ -270,3 +270,14 @@ Admin endpoints require an explicit `admin` principal.
 - **MCP**: local stdio only, trusted-local-process functionality with
   no tenant authorization; REST auth does not protect it. Never expose
   it over a network without equivalent authorization.
+
+## v0.4.4 — duplicate legacy credentials rejected
+
+- Identical non-empty `LLM_COST_TRACKER_API_KEY` and
+  `LLM_COST_TRACKER_ADMIN_API_KEY` values are invalid configuration:
+  auth validation (startup, `GET /ready`, and every protected request)
+  fails closed with 503 instead of letting the shared credential
+  resolve to admin. A legacy key that duplicates a configured
+  principal's key is likewise rejected — each credential must map to
+  exactly one identity. Error messages never contain key material.
+  Distinct user/admin keys are unaffected.

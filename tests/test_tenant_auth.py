@@ -174,3 +174,56 @@ def test_startup_validation_records_readiness(monkeypatch):
     with TestClient(main.app) as started:
         assert started.get("/ready").status_code==200
         assert main.app.state.auth_ready is True
+
+# --- v0.4.4: duplicate legacy credentials fail closed ----------------
+
+def _legacy_client(monkeypatch, user, admin, principals=None):
+    monkeypatch.setenv("LLM_COST_TRACKER_API_KEY", user)
+    monkeypatch.setenv("LLM_COST_TRACKER_ADMIN_API_KEY", admin)
+    if principals is None:
+        monkeypatch.delenv("LLM_COST_TRACKER_PRINCIPALS_JSON", raising=False)
+    else:
+        monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", json.dumps(principals))
+    main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    return TestClient(main.app)
+
+def test_identical_legacy_user_admin_keys_rejected(monkeypatch):
+    c=_legacy_client(monkeypatch, "shared-secret", "shared-secret")
+    hdr={"X-API-Key":"shared-secret"}
+    # Never admin, never user: whole auth config fails closed.
+    assert c.get("/health").status_code==200
+    r=c.get("/ready"); assert r.status_code==503 and "shared-secret" not in r.text
+    assert c.get("/models",headers=hdr).status_code==503
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"},headers=hdr).status_code==503
+    assert c.get("/reservations/stale",headers=hdr).status_code==503
+    with pytest.raises(AuthConfigError): principal_for_key("shared-secret")
+    with pytest.raises(AuthConfigError): principal_for_key(None)
+
+def test_identical_legacy_keys_rejected_even_with_principals(monkeypatch):
+    c=_legacy_client(monkeypatch, "shared-secret", "shared-secret", principals=[
+        {"id":"alice","role":"user","projects":["p1"],"key_sha256":h("alice-key")}])
+    assert c.get("/ready").status_code==503
+    assert c.get("/models",headers=ALICE).status_code==503
+    assert c.get("/models",headers={"X-API-Key":"shared-secret"}).status_code==503
+
+@pytest.mark.parametrize("legacy_env", ["LLM_COST_TRACKER_API_KEY","LLM_COST_TRACKER_ADMIN_API_KEY"])
+def test_legacy_key_duplicating_principal_key_rejected(monkeypatch, legacy_env):
+    # A legacy credential reusing a principal's key is ambiguous
+    # identity (e.g. legacy admin == alice's user key) — fail closed.
+    monkeypatch.delenv("LLM_COST_TRACKER_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_COST_TRACKER_ADMIN_API_KEY", raising=False)
+    monkeypatch.setenv(legacy_env, "alice-key")
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", json.dumps([
+        {"id":"alice","role":"user","projects":["p1"],"key_sha256":h("alice-key")}]))
+    main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    c=TestClient(main.app)
+    assert c.get("/ready").status_code==503
+    assert c.get("/models",headers=ALICE).status_code==503
+    with pytest.raises(AuthConfigError): principal_for_key("alice-key")
+
+def test_distinct_legacy_keys_still_work(monkeypatch):
+    c=_legacy_client(monkeypatch, "user-secret", "admin-secret")
+    assert c.get("/ready").status_code==200
+    assert c.get("/models",headers={"X-API-Key":"user-secret"}).status_code==200
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"},headers={"X-API-Key":"user-secret"}).status_code==403
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"},headers={"X-API-Key":"admin-secret"}).status_code==201

@@ -92,6 +92,26 @@ def _legacy_user_projects():
             "wildcard '*' would grant the legacy user key global access")
     return projects
 
+def _validate_credential_uniqueness(principals):
+    """Reject any credential configured for more than one identity.
+
+    In particular identical legacy user/admin keys must never resolve
+    to admin merely because the admin comparison runs first. A legacy
+    key also may not reuse a principal key. Fail closed (503 via
+    AuthConfigError) without leaking key material."""
+    user = os.getenv("LLM_COST_TRACKER_API_KEY")
+    admin = os.getenv("LLM_COST_TRACKER_ADMIN_API_KEY")
+    if user and admin and hmac.compare_digest(user, admin):
+        raise AuthConfigError(
+            "legacy user and admin API keys must be different; "
+            "identical credentials would collapse user/admin separation")
+    principal_hashes = {digest for digest, _ in principals}
+    for label, key in (("user", user), ("admin", admin)):
+        if key and _hash(key) in principal_hashes:
+            raise AuthConfigError(
+                f"legacy {label} API key duplicates a configured "
+                "principal key; each credential must map to one identity")
+
 def validate_auth_config():
     """Validate auth configuration; return the mode or raise
     AuthConfigError. Used at startup and by the readiness endpoint so
@@ -102,7 +122,7 @@ def validate_auth_config():
             "API auth is not configured: set principals/API keys "
             "(local development uses an ordinary user API key with "
             "explicit project membership; there is no auth bypass)")
-    _principals()            # strict principal validation (cached)
+    _validate_credential_uniqueness(_principals())
     _legacy_user_projects()  # legacy user key must not be wildcard-scoped
     return "configured"
 
@@ -110,6 +130,7 @@ def principal_for_key(key):
     if not configured():
         return Principal("", "unconfigured")
     principals = _principals()  # validate config even for missing key / legacy keys: fail closed
+    _validate_credential_uniqueness(principals)
     _legacy_user_projects()
     if not key:
         return None
