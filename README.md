@@ -54,9 +54,11 @@ pip install -r requirements.txt
 python demo.py                      # no API key, synthetic usage, in-memory DB
 uvicorn app.main:app --reload       # REST API + Swagger at /docs
 python -m pytest -q -m "not postgres"   # SQLite unit tests
-# PostgreSQL integration/concurrency tests (real PG, independent engines;
-# the test database is wiped per test — never point at production):
-TEST_DATABASE_URL=postgresql+psycopg://costtracker:pass@localhost:5432/llm_cost_tracker_test \
+# PostgreSQL integration/concurrency tests (real PG, independent engines).
+# DESTRUCTIVE: tables are dropped per test. Safety guard requires explicit
+# opt-in AND a clearly-named disposable test database (e.g. *_test);
+# production-like names are rejected before any DROP (tests/pg_test_safety.py):
+ALLOW_DESTRUCTIVE_PG_TESTS=1 TEST_DATABASE_URL=postgresql+psycopg://costtracker:pass@localhost:5432/llm_cost_tracker_test \
   python -m pytest -q -m postgres
 docker compose up --build           # API + PostgreSQL
 pip install "mcp[cli]" && python -m app.mcp_server   # MCP tools for agents

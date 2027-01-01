@@ -23,6 +23,7 @@ from sqlalchemy import create_engine, text
 
 from app.service import BudgetExceededError, CostTracker
 from app.store import Base, BudgetReservation, make_session_factory
+from pg_test_safety import validate_test_database_url
 
 URL = os.getenv("TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.postgres
@@ -38,6 +39,7 @@ if not URL:
 @pytest.fixture()
 def pg():
     """Clean schema + factory for independent trackers (own engine each)."""
+    validate_test_database_url(URL)  # opt-in + test-db name, before DROP
     engine = create_engine(URL)
     assert engine.dialect.name == "postgresql", "not a PostgreSQL URL"
     Base.metadata.drop_all(engine)
