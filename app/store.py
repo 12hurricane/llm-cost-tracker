@@ -512,12 +512,23 @@ def _migrate(engine):
                                "before migration; refusing to rebuild")
         if conn.in_transaction():  # pragma reads autobegin; clear it
             conn.rollback()
+        # v0.5.4: AUTOCOMMIT set above persists on the shared DBAPI
+        # connection, so conn.begin() was NOT a real transaction and a
+        # mid-migration failure left earlier statements committed
+        # (reproduced). Restore a transactional isolation level before
+        # BEGIN so the whole migration commits or rolls back as one.
+        txn = conn.execution_options(isolation_level="SERIALIZABLE")
         try:
-            with conn.begin():
-                before = {tuple(r) for r in conn.execute(
+            with txn.begin():
+                dbapi = txn.connection.dbapi_connection
+                if dbapi.isolation_level is None:  # still AUTOCOMMIT
+                    raise RuntimeError(
+                        "SQLite migration connection is in AUTOCOMMIT; "
+                        "refusing to migrate without atomicity")
+                before = {tuple(r) for r in txn.execute(
                     text("PRAGMA foreign_key_check")).fetchall()}
-                _migrate_txn(engine, conn, insp)
-                after = {tuple(r) for r in conn.execute(
+                _migrate_txn(engine, txn, insp)
+                after = {tuple(r) for r in txn.execute(
                     text("PRAGMA foreign_key_check")).fetchall()}
                 introduced = after - before
                 if introduced:
@@ -525,7 +536,12 @@ def _migrate(engine):
                         "migration introduced foreign key violations: "
                         f"{sorted(introduced)!r}; rolling back")
         finally:
+            if conn.in_transaction():
+                conn.rollback()
             ac.execute(text("PRAGMA foreign_keys=ON"))
+            if not ac.execute(text("PRAGMA foreign_keys")).scalar():
+                raise RuntimeError("could not restore SQLite "
+                                   "foreign_keys=ON after migration")
 
 
 # Serialises create_all+migrate within a process; PostgreSQL advisory

@@ -386,3 +386,23 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: env-configured principals (no DB
   membership tables / key rotation), no composite tenant foreign
   keys, MCP trusted local stdio only.
+
+## v0.5.4 — SQLite migration transaction atomicity
+
+- **Reproduced defect**: `_migrate` set `AUTOCOMMIT` to toggle
+  `PRAGMA foreign_keys`, and that isolation level persisted on the
+  shared DBAPI connection — so the following `conn.begin()` was not a
+  real transaction. An injected mid-migration failure left earlier
+  DDL/DML committed (partially migrated database), despite the
+  rollback claim in v0.5.3.
+- **Fix**: restore `SERIALIZABLE` isolation before `BEGIN`, verify the
+  DBAPI connection is not in AUTOCOMMIT inside the transaction, run
+  the whole migration + `foreign_key_check` in that one transaction,
+  then restore `foreign_keys=ON` (verified) after commit/rollback.
+- **Regression test**: failure injected *after* the full real
+  migration body runs; original schema/data snapshot must be byte-for-
+  byte intact afterwards, and retrying the migration succeeds with FK
+  enforcement on.
+- Honest limits unchanged: env-configured principals (no DB
+  membership tables / key rotation), no composite tenant foreign
+  keys, MCP trusted local stdio only.
