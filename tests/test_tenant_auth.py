@@ -46,3 +46,46 @@ def test_legacy_user_key_scoped_to_default(monkeypatch):
     c=TestClient(main.app); hdr={"X-API-Key":"legacy"}
     assert c.post("/usage",json=usage("default","default"),headers=hdr).status_code==201
     assert c.post("/usage",json=usage("other","default"),headers=hdr).status_code==403
+
+import pytest
+from app.auth import AuthConfigError, principal_for_key
+
+def _cfg(monkeypatch, entries):
+    for v in ("LLM_COST_TRACKER_API_KEY","LLM_COST_TRACKER_ADMIN_API_KEY","LLM_COST_TRACKER_AUTH_DISABLED"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON",
+                       entries if isinstance(entries,str) else json.dumps(entries))
+    main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    return TestClient(main.app)
+
+@pytest.mark.parametrize("role", ["uesr","disabled","","superuser","Admin","USER",None,123])
+def test_invalid_role_fails_closed(monkeypatch, role):
+    c=_cfg(monkeypatch,[{"id":"x","role":role,"projects":["*"],"key_sha256":h("k")}])
+    r=c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"},headers={"X-API-Key":"k"})
+    assert r.status_code==503  # never admin, never success
+    assert c.get("/models",headers={"X-API-Key":"k"}).status_code==503
+    with pytest.raises(AuthConfigError): principal_for_key("k")
+
+@pytest.mark.parametrize("entries", [
+    [{"id":"a","role":"user","projects":[],"key_sha256":h("k")},{"id":"a","role":"admin","projects":[],"key_sha256":h("k2")}],
+    [{"id":"a","role":"user","projects":[],"key_sha256":h("k")},{"id":"b","role":"admin","projects":[],"key_sha256":h("k")}],
+    [{"id":"a","role":"user","projects":[],"key_sha256":"not-a-hash"}],
+    [{"id":"a","role":"user","projects":[],"key_sha256":""}],
+    [{"id":"","role":"user","projects":[],"key_sha256":h("k")}],
+    [{"id":"a","role":"user","projects":"p1","key_sha256":h("k")}],
+    [{"id":"a","role":"user","projects":[123],"key_sha256":h("k")}],
+    [{"id":"a","role":"user","projects":["p","p"],"key_sha256":h("k")}],
+    [{"id":"a","role":"user","key_sha256":h("k"),"extra":1}],
+    [], {"id":"a"}, "not json",
+])
+def test_invalid_principal_config_fails_closed(monkeypatch, entries):
+    c=_cfg(monkeypatch,entries)
+    assert c.get("/models",headers={"X-API-Key":"k"}).status_code==503
+    assert h("k") not in c.get("/models",headers={"X-API-Key":"k"}).text
+
+def test_valid_roles_and_admin_explicit(monkeypatch):
+    c=client(monkeypatch)
+    assert c.get("/models",headers=ALICE).status_code==200
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"0.06","output_per_1m":"0.09"},headers=ADMIN).status_code==201
+    assert c.get("/reservations/stale",headers=ALICE).status_code==403
+    assert c.get("/reservations/stale",headers=ADMIN).status_code==200

@@ -18,15 +18,18 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from .pricing import UnknownModelError
-from .auth import principal_for_key
+from .auth import AuthConfigError, principal_for_key
 from .service import BudgetExceededError, CostTracker
 
-app = FastAPI(title="LLM Cost Tracker", version="0.4.0")
+app = FastAPI(title="LLM Cost Tracker", version="0.4.1")
 tracker = CostTracker()
 
 
 def _principal(x_api_key: str | None = Header(default=None)):
-    principal = principal_for_key(x_api_key)
+    try:
+        principal = principal_for_key(x_api_key)
+    except AuthConfigError as e:
+        raise HTTPException(503, f"invalid auth configuration: {e}")
     if principal is not None and principal.role == "unconfigured":
         raise HTTPException(503, "API auth is not configured: set principals/API keys "
                                  "(or, local dev only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
@@ -35,10 +38,15 @@ def _principal(x_api_key: str | None = Header(default=None)):
     return principal
 
 def require_user(principal=Depends(_principal)):
+    if principal.role not in ("user", "admin", "disabled"):
+        raise HTTPException(403, "valid principal role required")
     return principal
 
 def require_admin(principal=Depends(_principal)):
-    if principal.role == "user":
+    # Explicit allow-list only. "disabled" exists solely for explicit
+    # local-dev mode (no keys configured + AUTH_DISABLED flag); any
+    # other/unknown role is denied, never treated as admin.
+    if principal.role not in ("admin", "disabled"):
         raise HTTPException(403, "admin API key required")
     return principal
 

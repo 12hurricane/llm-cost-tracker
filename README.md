@@ -224,3 +224,13 @@ retain pricing/budget/recovery access. Legacy single user key is scoped to
 `LLM_COST_TRACKER_USER_PROJECTS` (default `default` project only) and
 `LLM_COST_TRACKER_USER_ID` (default `default`). MCP remains a local stdio
 tool — do not expose it over a network without equivalent authorization.
+
+## v0.4.1 — strict role/principal validation (fail closed)
+
+Principal config is strictly validated: role must be exactly `user` or
+`admin` (unknown/misspelled/`disabled`/empty roles are rejected, never
+treated as admin), ids and key hashes must be unique, `key_sha256` must
+be 64 hex chars, and `projects` must be a list of unique non-empty
+strings. Invalid configuration returns 503 on protected endpoints.
+Admin endpoints require an explicit `admin` principal (the explicit
+local-dev disabled mode aside).
