@@ -717,10 +717,14 @@ or corrupted row with any other key_id is returned as `[withheld]`.
   timeout/reset/lost response after the provider accepted the request
   could therefore erase real spend from accounting.
 - Now the hold is released **only on a confirmed rejection**:
-  `ProviderRejectedError`, an exception with `provider_rejected=True` /
-  `not_billed=True`, or an HTTP `status_code`/`status` of
-  400/401/403/404/422/429 (rejected before processing).
-- Every other failure (timeouts, connection resets, 408/409, 5xx,
+  `ProviderRejectedError`, or an exception with
+  `provider_rejected=True` / `not_billed=True` asserted by your
+  provider integration (a trusted integration assertion, not
+  arbitrary metadata). A generic HTTP `status_code`/`status` —
+  400/401/403/404/422/429 included — never proves not-billed: it may
+  come from a proxy/intermediary while the provider still processed
+  and billed the request, so it stays ambiguous.
+- Every other failure (timeouts, connection resets, any HTTP status,
   generic errors, interrupts) marks the reservation
   `reconciliation_required` — it still counts against budgets and is
   not releasable — and raises `ProviderOutcomeUnknownError` carrying

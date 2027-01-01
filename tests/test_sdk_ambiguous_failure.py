@@ -33,6 +33,10 @@ class StatusError(RuntimeError):
     ConnectionError("connection dropped"), RuntimeError("down"),
     StatusError(500), StatusError(502), StatusError(503), StatusError(408),
     StatusError(409),
+    # A generic status alone never proves not-billed (may come from a
+    # proxy/intermediary): even classic rejection codes stay ambiguous.
+    StatusError(400), StatusError(401), StatusError(403), StatusError(404),
+    StatusError(422), StatusError(429),
 ])
 def test_ambiguous_failure_retains_hold(exc):
     t, c = setup()
@@ -50,10 +54,7 @@ def test_ambiguous_failure_retains_hold(exc):
     assert log["reservation"]["status"] == "settled" and reserved(t) == 0
 
 
-@pytest.mark.parametrize("exc", [
-    ProviderRejectedError("invalid"), StatusError(400), StatusError(401),
-    StatusError(403), StatusError(404), StatusError(422), StatusError(429),
-])
+@pytest.mark.parametrize("exc", [ProviderRejectedError("invalid")])
 def test_confirmed_rejection_releases_hold(exc):
     t, c = setup()
     def boom():
@@ -70,6 +71,11 @@ def test_explicit_not_billed_marker_and_classification():
     assert is_confirmed_rejection(exc)
     assert not is_confirmed_rejection(TimeoutError())
     assert not is_confirmed_rejection(StatusError(500))
+    for code in (400, 401, 403, 404, 422, 429):
+        assert not is_confirmed_rejection(StatusError(code))
+        alt = RuntimeError("http")
+        alt.status = code  # `status` spelling is equally untrusted
+        assert not is_confirmed_rejection(alt)
     with pytest.raises(RuntimeError):
         c.call(lambda: (_ for _ in ()).throw(exc), prompt="hi",
                expected_output_tokens=1000)

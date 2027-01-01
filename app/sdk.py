@@ -34,30 +34,22 @@ class ProviderOutcomeUnknownError(RuntimeError):
         self.original = original
 
 
-# HTTP statuses that mean the provider rejected the request before
-# processing it (not billed). 408/409 and every 5xx are ambiguous: the
-# request may have been processed before the failure was observed.
-_CONFIRMED_REJECTION_STATUSES = frozenset({400, 401, 403, 404, 422, 429})
-
-
 def is_confirmed_rejection(exc) -> bool:
     """True only when `exc` proves the provider did not process/bill.
 
-    Explicit signals, in order: ProviderRejectedError; a truthy
-    `provider_rejected`/`not_billed` attribute set by the caller's
-    provider integration; an HTTP status_code/status in the confirmed
-    rejection set. Everything else (timeouts, resets, 5xx, generic
-    exceptions) is ambiguous and must retain the hold."""
+    Only explicit trusted signals count: ProviderRejectedError, or a
+    `provider_rejected=True`/`not_billed=True` attribute asserted by
+    the caller's provider integration (a trusted integration
+    assertion, not arbitrary user-provided metadata). A generic HTTP
+    status_code/status (400/401/403/404/422/429 included) proves
+    nothing: it may come from a proxy/intermediary, and the request
+    may still have been processed/billed. Everything else (timeouts,
+    resets, any status, generic exceptions) is ambiguous and must
+    retain the hold."""
     if isinstance(exc, ProviderRejectedError):
         return True
-    if getattr(exc, "provider_rejected", None) is True \
-            or getattr(exc, "not_billed", None) is True:
-        return True
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "status", None)
-    return isinstance(status, int) and not isinstance(status, bool) \
-        and status in _CONFIRMED_REJECTION_STATUSES
+    return getattr(exc, "provider_rejected", None) is True \
+        or getattr(exc, "not_billed", None) is True
 
 
 class UsageUnknownError(RuntimeError):
