@@ -904,3 +904,33 @@ def test_pg_v082_audit_and_init_transaction_rollback(pg, monkeypatch):
         with engine.begin() as c:
             c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
+
+
+def test_pg_rate_limit_atomic_across_workers(pg, monkeypatch):
+    """v0.9: concurrent hits from independent engines/sessions share
+    one DB bucket — distinct counts 1..N, no bypass; endpoint 429."""
+    from fastapi.testclient import TestClient
+    import app.main as main
+    from app import ratelimit
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX", "1000")
+    trackers = [pg() for _ in range(4)]
+    fns = [lambda t=t: [ratelimit.hit(t.session_factory, "auth_fail",
+                                      "198.51.100.7")[0] for _ in range(5)]
+           for t in trackers]
+    results, errors = run_concurrent(fns)
+    assert not any(errors), errors
+    assert sorted(c for batch in results for c in batch) == list(range(1, 21))
+    # Endpoint behaviour on PostgreSQL: limit 2 -> third failure 429.
+    for v in ("LLM_COST_TRACKER_API_KEY", "LLM_COST_TRACKER_ADMIN_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", json.dumps([
+        {"id": "ops", "role": "admin", "projects": ["*"],
+         "key_sha256": hashlib.sha256(b"ops-key").hexdigest()}]))
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX", "2")
+    main.tracker = pg()
+    c = TestClient(main.app)
+    assert c.get("/models", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert c.get("/models", headers={"X-API-Key": "wrong"}).status_code == 401
+    r = c.get("/models", headers={"X-API-Key": "wrong"})
+    assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1
+    assert c.get("/models", headers={"X-API-Key": "ops-key"}).status_code == 200

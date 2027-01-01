@@ -636,3 +636,42 @@ implementation, then regression tests.
   `auth_succeeded`/`auth_failed` write rolls back only itself, not
   the throttled `last_used_at` update, and never changes the auth
   outcome.
+
+## v0.9.0 — DB-backed rate limiting
+
+- **Shared state, not process memory.** Buckets live in the
+  `rate_limit_buckets` table in the same database (PostgreSQL in
+  production; created by `create_all` on startup/migration), so all
+  workers/instances enforce one limit. Each hit is a single atomic
+  upsert (`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`) on a
+  fixed window — concurrent requests get distinct counts and cannot
+  race past the limit (proven on SQLite and PostgreSQL with
+  independent engines). Subjects (client IP, admin principal) are
+  stored only as SHA-256 hashes; no key material is recorded.
+- **What is limited.** Authentication failures (missing/invalid/
+  revoked/expired key, and non-admin attempts on admin endpoints):
+  default **20 per 300s per client IP**
+  (`LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX` /
+  `..._AUTH_FAIL_WINDOW_SECONDS`). API-key create/revoke/rotate:
+  default **30 per 300s per admin principal + client**
+  (`LLM_COST_TRACKER_RATE_LIMIT_ADMIN_MAX` /
+  `..._ADMIN_WINDOW_SECONDS`). Normal usage endpoints are not
+  limited, and valid credentials are never blocked by other
+  clients' failures.
+- **429 + Retry-After** once over the limit (seconds to the window
+  boundary); the response reveals nothing about whether a key
+  exists. The blocked admin operation does not run.
+- **Trusted proxy.** `X-Forwarded-For` is ignored unless
+  `LLM_COST_TRACKER_TRUSTED_PROXY=1` — only set that behind a proxy
+  that overwrites the header, otherwise clients could spoof a
+  fresh bucket per request.
+- **Fail closed.** Invalid limiter configuration or an unavailable
+  limiter backend returns **503** for the protected operation
+  instead of silently disabling limiting. Recovery: fix the
+  configuration / restore database connectivity and restart; no
+  manual bucket reset is needed (windows expire on their own, and
+  expired buckets are cleaned up opportunistically).
+- Honest limits: fixed windows allow a burst across a window
+  boundary (up to 2× the limit briefly); admins remain global root
+  credentials; MCP remains single-principal local stdio (its
+  credential is operator-configured, not network-facing).

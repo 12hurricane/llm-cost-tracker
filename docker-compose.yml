@@ -23,6 +23,13 @@ services:
       # ordinary user API key (LLM_COST_TRACKER_USER_PROJECTS scopes it).
       LLM_COST_TRACKER_API_KEY: ${LLM_COST_TRACKER_API_KEY:?set LLM_COST_TRACKER_API_KEY}
       LLM_COST_TRACKER_ADMIN_API_KEY: ${LLM_COST_TRACKER_ADMIN_API_KEY:?set LLM_COST_TRACKER_ADMIN_API_KEY}
+      # v0.9 rate limiting (DB-backed, shared across workers).
+      LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX: ${LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX:-20}
+      LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_WINDOW_SECONDS: ${LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_WINDOW_SECONDS:-300}
+      LLM_COST_TRACKER_RATE_LIMIT_ADMIN_MAX: ${LLM_COST_TRACKER_RATE_LIMIT_ADMIN_MAX:-30}
+      LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WINDOW_SECONDS: ${LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WINDOW_SECONDS:-300}
+      # Only 1 behind a proxy that overwrites X-Forwarded-For.
+      LLM_COST_TRACKER_TRUSTED_PROXY: ${LLM_COST_TRACKER_TRUSTED_PROXY:-0}
     # Loopback only by default: not published on all interfaces. This
     # does NOT protect a deployment behind a reverse proxy or with a
     # different network configuration — auth is the boundary there.

@@ -16,13 +16,14 @@ import os
 from contextlib import asynccontextmanager
 from decimal import Decimal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .pricing import UnknownModelError
 from .auth import AuthConfigError, configured, principal_for_key, validate_auth_config
 from .service import BudgetExceededError, CostTracker
 from . import apikeys as _apikeys
+from . import ratelimit as _ratelimit
 from datetime import datetime
 
 @asynccontextmanager
@@ -38,18 +39,54 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.8.2", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.9.0", lifespan=_lifespan)
 tracker = CostTracker()
 
 
-def _principal(x_api_key: str | None = Header(default=None)):
+def _client_ip(request):
+    """Bucket identity for auth failures. X-Forwarded-For is honoured
+    ONLY behind a configured trusted proxy; otherwise any client
+    could spoof a fresh bucket per request."""
+    if _ratelimit.trusted_proxy():
+        forwarded = request.headers.get("x-forwarded-for", "")
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limit(scope, subject):
+    """Record a hit; 429 + Retry-After once over the limit, 503 if
+    the limiter cannot be enforced (fail closed, never silently
+    unprotected). The response reveals nothing about any key."""
+    try:
+        count, limit, retry_after = _ratelimit.hit(
+            tracker.session_factory, scope, subject)
+    except (_ratelimit.RateLimitConfigError,
+            _ratelimit.RateLimitUnavailable) as e:
+        raise HTTPException(503, f"rate limiting unavailable: {e}")
+    if count > limit:
+        raise HTTPException(
+            429, "too many requests; retry later",
+            headers={"Retry-After": str(retry_after)})
+
+
+def _auth_failed(request):
+    # Count the failure first: once over the limit this raises 429
+    # instead of 401. Valid credentials are never blocked by other
+    # clients' failures — only failures consume the bucket.
+    _rate_limit("auth_fail", _client_ip(request))
+    raise HTTPException(401, "missing or invalid X-API-Key")
+
+
+def _principal(request: Request, x_api_key: str | None = Header(default=None)):
     # DB-backed keys (v0.6, lct_...) are authoritative for their
     # tenant/role/projects and checked fresh every request, so
     # revocation/expiry take effect immediately. A malformed/revoked/
     # expired DB key never falls back to env keys.
     db_principal = _apikeys.principal_for_db_key(tracker.session_factory, x_api_key)
     if db_principal is False:
-        raise HTTPException(401, "missing or invalid X-API-Key")
+        _auth_failed(request)
     if db_principal is not None:
         # Still validate env config if present: invalid env config
         # fails closed rather than being bypassed by a DB key.
@@ -66,7 +103,7 @@ def _principal(x_api_key: str | None = Header(default=None)):
     if principal is not None and principal.role == "unconfigured":
         raise HTTPException(503, "API auth is not configured: set principals/API keys")
     if principal is None:
-        raise HTTPException(401, "missing or invalid X-API-Key")
+        _auth_failed(request)
     return principal
 
 def require_user(principal=Depends(_principal)):
@@ -74,12 +111,22 @@ def require_user(principal=Depends(_principal)):
         raise HTTPException(403, "valid principal role required")
     return principal
 
-def require_admin(principal=Depends(_principal)):
+def require_admin(request: Request, principal=Depends(_principal)):
     # Exactly "admin". No unknown/missing role is ever treated as
-    # admin, and there is no development bypass role.
+    # admin, and there is no development bypass role. Repeated
+    # non-admin attempts on admin endpoints consume the auth-failure
+    # bucket (429 once over the limit, 403 below it).
     if principal.role != "admin":
+        _rate_limit("auth_fail", _client_ip(request))
         raise HTTPException(403, "admin API key required")
     return principal
+
+
+def _admin_key_op(request, principal):
+    """Rate-limit sensitive key lifecycle ops per admin principal +
+    client, before the operation runs."""
+    _rate_limit("admin_key_ops",
+                f"{principal.id}|{_client_ip(request)}")
 
 def _norm(value):
     return value.strip() if isinstance(value, str) else value
@@ -329,8 +376,10 @@ class ApiKeyIn(BaseModel):
     expires_at: datetime | None = None
 
 @app.post("/api-keys", status_code=201)
-def create_api_key(body: ApiKeyIn, principal=Depends(require_admin)):
+def create_api_key(body: ApiKeyIn, request: Request,
+                   principal=Depends(require_admin)):
     """Admin only. Plaintext secret returned exactly once."""
+    _admin_key_op(request, principal)
     try:
         return _apikeys.create_api_key(
             tracker.session_factory, body.tenant_id, body.principal_id,
@@ -357,7 +406,9 @@ def list_api_key_audit_events(tenant_id: str | None = None,
         raise HTTPException(400, str(e))
 
 @app.post("/api-keys/{key_id}/revoke")
-def revoke_api_key(key_id: str, principal=Depends(require_admin)):
+def revoke_api_key(key_id: str, request: Request,
+                   principal=Depends(require_admin)):
+    _admin_key_op(request, principal)
     try:
         return _apikeys.revoke_api_key(tracker.session_factory, key_id,
                                        actor_id=principal.id)
@@ -365,8 +416,10 @@ def revoke_api_key(key_id: str, principal=Depends(require_admin)):
         raise HTTPException(404, "unknown key_id")
 
 @app.post("/api-keys/{key_id}/rotate", status_code=201)
-def rotate_api_key(key_id: str, principal=Depends(require_admin)):
+def rotate_api_key(key_id: str, request: Request,
+                   principal=Depends(require_admin)):
     """Atomically revoke old key and issue replacement (secret once)."""
+    _admin_key_op(request, principal)
     try:
         return _apikeys.rotate_api_key(tracker.session_factory, key_id,
                                        created_by=principal.id)

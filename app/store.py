@@ -7,8 +7,9 @@ import threading
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import (Boolean, CheckConstraint, Date, DateTime, ForeignKeyConstraint,
-                        Integer, Numeric, String, Text, UniqueConstraint,
+from sqlalchemy import (BigInteger, Boolean, CheckConstraint, Date, DateTime,
+                        ForeignKeyConstraint, Integer, Numeric, String, Text,
+                        UniqueConstraint,
                         create_engine, event, inspect, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -216,6 +217,25 @@ class ApiKeyAuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
         index=True)
+
+
+class RateLimitBucket(Base):
+    """Shared rate-limit state (v0.9). One row per scope+subject+
+    fixed window; hits incremented by a single atomic upsert, so all
+    workers/instances sharing this database enforce one limit.
+    subject is a SHA-256 hash (client IP / admin principal) — never
+    a raw IP, API key, or auth header."""
+    __tablename__ = "rate_limit_buckets"
+    __table_args__ = (
+        UniqueConstraint("scope", "subject", "window_start",
+                         name="uq_rate_limit_bucket"),
+        CheckConstraint("hits > 0", name="ck_rate_limit_hits"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    scope: Mapped[str] = mapped_column(String(30), index=True)
+    subject: Mapped[str] = mapped_column(String(64))
+    window_start: Mapped[int] = mapped_column(BigInteger, index=True)
+    hits: Mapped[int] = mapped_column(Integer, default=1)
 
 
 # Columns added after the first release; create_all does not alter existing
