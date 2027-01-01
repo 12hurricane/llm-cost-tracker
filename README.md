@@ -899,6 +899,16 @@ and `CREATE`/`USAGE` on `public`), and the tests connect only as
 that role. Locally, provision the same role in a disposable
 instance before running `-m postgres`.
 
+The `pg` fixture disposes every engine pool it creates (idle pools
+of earlier trackers on each new tracker, and all of them at
+teardown): each undisposed engine retains ~2 idle connections, and
+long tests creating dozens of independent trackers otherwise
+exhaust PostgreSQL's default 100 connection slots mid-suite
+(`remaining connection slots are reserved for roles with the
+SUPERUSER attribute`). Dispose is not terminal — a tracker used
+again reconnects on checkout — so concurrent-worker independence
+is unchanged.
+
 ## Commit signing policy
 
 New commits to `main` should be SSH-signed and show as **Verified**

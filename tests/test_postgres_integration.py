@@ -40,7 +40,15 @@ if not URL:
 
 @pytest.fixture()
 def pg():
-    """Clean schema + factory for independent trackers (own engine each)."""
+    """Clean schema + factory for independent trackers (own engine each).
+
+    Every engine this fixture creates is disposed at teardown. Each
+    undisposed engine pool retains idle connections, and with ~26
+    tests creating several trackers each the suite exhausted
+    PostgreSQL's default 100 connection slots in CI (``remaining
+    connection slots are reserved for roles with the SUPERUSER
+    attribute``) even though no test needed that many at once.
+    """
     # Opt-in + host allowlist + test-db name + least-privilege live
     # role, all verified before any DROP (tests/pg_test_safety.py).
     engine = verified_engine(URL, create_engine)
@@ -50,12 +58,31 @@ def pg():
     with engine.begin() as c:
         c.execute(text("DROP TABLE IF EXISTS usage_logs CASCADE"))
     engine.dispose()
-    make_session_factory(URL)  # create schema + migrate once, sequentially
+    # Create schema + migrate once, sequentially; dispose immediately
+    # so its pool does not hold idle connections for the whole test.
+    make_session_factory(URL).kw["bind"].dispose()
+
+    engines = []
 
     def new_tracker():
-        return CostTracker(session_factory=make_session_factory(URL))
+        # Dispose idle pools of trackers created earlier in this test:
+        # long tests call pg() dozens of times sequentially and each
+        # engine retains ~2 idle connections (init lock + migration),
+        # which alone can exhaust connection slots mid-test. Dispose
+        # is not terminal — a tracker used again (e.g. concurrent
+        # workers created in a list) simply reconnects on checkout,
+        # and checked-out connections are unaffected.
+        for eng in engines:
+            eng.dispose()
+        factory = make_session_factory(URL)
+        engines.append(factory.kw["bind"])
+        return CostTracker(session_factory=factory)
 
     yield new_tracker
+    # Return every pooled connection before dropping the schema, so
+    # idle connections cannot accumulate across tests.
+    for eng in engines:
+        eng.dispose()
     engine = verified_engine(URL, create_engine)
     Base.metadata.drop_all(engine)
     engine.dispose()
@@ -402,6 +429,9 @@ def test_pg_same_project_same_user_tenant_isolation(pg, monkeypatch):
     # Concurrent startup/migration: advisory lock serialises DDL.
     results, errors = run_concurrent(
         [lambda: make_session_factory(URL) for _ in range(6)])
+    for factory in results:  # return pooled connections (CI slots)
+        if factory is not None:
+            factory.kw["bind"].dispose()
     assert not [e for e in errors if e], errors
     assert pg().spending("project", "production",
                          tenant_id=None)["requests"] >= 4
@@ -547,6 +577,7 @@ def test_pg_first_startup_multiprocess_fresh_schema(pg, tmp_path):
     with engine.begin() as c:
         c.execute(text(f'CREATE SCHEMA "{schema}"'))
     engine.dispose()
+    t = None
     try:
         _spawn_first_startup(_schema_url(schema), tmp_path / "go", 6,
                              write="budget")
@@ -567,6 +598,8 @@ def test_pg_first_startup_multiprocess_fresh_schema(pg, tmp_path):
                 "AND is_nullable='YES'"), {"s": schema}).scalar() == 0
         engine.dispose()
     finally:
+        if t is not None:
+            t.session_factory.kw["bind"].dispose()
         engine = create_engine(URL)
         with engine.begin() as c:
             c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
@@ -601,6 +634,7 @@ def test_pg_first_startup_multiprocess_predecessor_schema(pg, tmp_path):
             VALUES ('groq','llama-3.3-70b-versatile','p','u',100,10,
                     0.001,1,'legacy-key')"""))
     engine.dispose()
+    t = None
     try:
         _spawn_first_startup(_schema_url(schema), tmp_path / "go", 4,
                              write="budget")
@@ -612,6 +646,8 @@ def test_pg_first_startup_multiprocess_predecessor_schema(pg, tmp_path):
                     idempotency_key="legacy-key")  # scoped now
         assert len(t.list_budgets()) == 4
     finally:
+        if t is not None:
+            t.session_factory.kw["bind"].dispose()
         engine = create_engine(URL)
         with engine.begin() as c:
             c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
@@ -900,7 +936,7 @@ def test_pg_v082_audit_and_init_transaction_rollback(pg, monkeypatch):
                 {"s": schema})}
         assert tables == {"budgets"}  # create_all rolled back
         assert "tenant_id" not in cols  # first pass rolled back
-        make_session_factory(_schema_url(schema))  # retry succeeds
+        make_session_factory(_schema_url(schema)).kw["bind"].dispose()
     finally:
         with engine.begin() as c:
             c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
@@ -1191,7 +1227,7 @@ def test_pg_reconciliation_metadata_migration_and_lifecycle(pg):
                    ('default','p','u',0.01,'reserved',
                     'openai','gpt-4o-mini',1)"""))
     engine.dispose()
-    make_session_factory(URL)  # migration under advisory lock
+    make_session_factory(URL).kw["bind"].dispose()  # migration
 
     def rows(sql, **params):
         eng = create_engine(URL)
@@ -1385,3 +1421,4 @@ def test_pg_audit_hash_chain_concurrent_and_tamper(pg):
         s.commit()
     out = apikeys.verify_audit_chain(sessions)
     assert out["valid"] is False and "head" in out["error"]
+    sessions.kw["bind"].dispose()
