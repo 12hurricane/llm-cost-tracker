@@ -1,0 +1,180 @@
+"""CostTracker service: estimation, actual-usage logging, budgets.
+
+Decisions implemented: SDK-wrapper tracking (see sdk.py), manual versioned
+pricing, soft + hard budget limits (hard enforced pre-request).
+"""
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from sqlalchemy import func, select
+
+from .cost import calculate_cost
+from .pricing import PricingStore
+from .store import Alert, Budget, UsageLog, make_session_factory
+from .tokenizer import estimate_tokens
+
+ALERT_THRESHOLDS = (50, 80, 100)
+
+
+class BudgetExceededError(RuntimeError):
+    pass
+
+
+class CostTracker:
+    def __init__(self, session_factory=None, pricing: PricingStore | None = None):
+        self._sessions = session_factory or make_session_factory()
+        self.pricing = pricing or PricingStore()
+
+    # ---- R1: estimation -------------------------------------------------
+    def estimate(self, provider, model, prompt="", expected_output_tokens=0,
+                 input_tokens=None) -> dict:
+        price = self.pricing.current(provider, model)
+        if input_tokens is None:
+            est = estimate_tokens(prompt, model)
+            input_tokens, method = est["tokens"], est["method"]
+        else:
+            method = "provided"
+        cost = calculate_cost(price, input_tokens, expected_output_tokens)
+        return {
+            "provider": provider, "model": model, "pricing_version": price.version,
+            "estimated_input_tokens": input_tokens,
+            "estimated_output_tokens": expected_output_tokens,
+            "estimated_cost_usd": str(cost), "tokenizer_method": method,
+            "note": "Estimate only; provider-reported usage is logged after the call.",
+        }
+
+    # ---- R2: actual usage logging + estimate-vs-actual ------------------
+    def log_usage(self, provider, model, input_tokens, output_tokens,
+                  cached_input_tokens=0, project_id="default", user_id="default",
+                  estimated_input_tokens=None, estimated_cost=None) -> dict:
+        price = self.pricing.current(provider, model)
+        actual = calculate_cost(price, input_tokens, output_tokens, cached_input_tokens)
+        with self._sessions() as s:
+            row = UsageLog(
+                provider=provider, model=model, project_id=project_id, user_id=user_id,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens, actual_cost=actual,
+                estimated_input_tokens=estimated_input_tokens,
+                estimated_cost=Decimal(str(estimated_cost)) if estimated_cost is not None else None,
+                pricing_version=price.version)
+            s.add(row)
+            s.commit()
+            result = self._log_dict(row)
+            alerts = self._evaluate_budgets(s, project_id, user_id)
+        result["alerts_triggered"] = alerts
+        if estimated_cost is not None:
+            result["estimate_vs_actual_usd"] = str(actual - Decimal(str(estimated_cost)))
+        return result
+
+    def list_usage(self, project_id=None, user_id=None, limit=100):
+        with self._sessions() as s:
+            q = select(UsageLog).order_by(UsageLog.id.desc()).limit(limit)
+            if project_id:
+                q = q.where(UsageLog.project_id == project_id)
+            if user_id:
+                q = q.where(UsageLog.user_id == user_id)
+            return [self._log_dict(r) for r in s.scalars(q)]
+
+    @staticmethod
+    def _log_dict(r: UsageLog) -> dict:
+        return {
+            "id": r.id, "provider": r.provider, "model": r.model,
+            "project_id": r.project_id, "user_id": r.user_id,
+            "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
+            "cached_input_tokens": r.cached_input_tokens,
+            "actual_cost_usd": str(r.actual_cost),
+            "estimated_cost_usd": str(r.estimated_cost) if r.estimated_cost is not None else None,
+            "pricing_version": r.pricing_version,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+
+    # ---- spending --------------------------------------------------------
+    def spending(self, scope: str, scope_id: str) -> dict:
+        col = UsageLog.project_id if scope == "project" else UsageLog.user_id
+        with self._sessions() as s:
+            total, requests, inp, out = s.execute(
+                select(func.coalesce(func.sum(UsageLog.actual_cost), 0),
+                       func.count(UsageLog.id),
+                       func.coalesce(func.sum(UsageLog.input_tokens), 0),
+                       func.coalesce(func.sum(UsageLog.output_tokens), 0))
+                .where(col == scope_id)).one()
+        return {"scope": scope, "scope_id": scope_id, "total_cost_usd": str(Decimal(str(total))),
+                "requests": requests, "input_tokens": int(inp), "output_tokens": int(out)}
+
+    # ---- R6: budgets, soft + hard ---------------------------------------
+    def set_budget(self, scope, scope_id, limit_usd, period="monthly", hard_limit=False) -> dict:
+        if scope not in ("project", "user"):
+            raise ValueError("scope must be 'project' or 'user'")
+        with self._sessions() as s:
+            b = Budget(scope=scope, scope_id=scope_id, period=period,
+                       limit_usd=Decimal(str(limit_usd)), hard_limit=hard_limit)
+            s.add(b); s.commit()
+            return self._budget_dict(b)
+
+    def list_budgets(self):
+        with self._sessions() as s:
+            return [self._budget_dict(b) for b in s.scalars(select(Budget))]
+
+    @staticmethod
+    def _budget_dict(b: Budget) -> dict:
+        return {"id": b.id, "scope": b.scope, "scope_id": b.scope_id, "period": b.period,
+                "limit_usd": str(b.limit_usd), "hard_limit": b.hard_limit}
+
+    def _spent_in_period(self, s, budget: Budget) -> Decimal:
+        col = UsageLog.project_id if budget.scope == "project" else UsageLog.user_id
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if budget.period == "monthly":
+            start = start.replace(day=1)
+        total = s.scalar(select(func.coalesce(func.sum(UsageLog.actual_cost), 0))
+                         .where(col == budget.scope_id, UsageLog.created_at >= start))
+        return Decimal(str(total))
+
+    def check_budget(self, project_id="default", user_id="default",
+                     estimated_cost=None) -> dict:
+        """Pre-request check. Hard limit + estimate over limit => blocked."""
+        est = Decimal(str(estimated_cost)) if estimated_cost is not None else Decimal(0)
+        checks = []
+        with self._sessions() as s:
+            budgets = list(s.scalars(select(Budget).where(
+                ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
+                ((Budget.scope == "user") & (Budget.scope_id == user_id)))))
+            for b in budgets:
+                spent = self._spent_in_period(s, b)
+                projected = spent + est
+                pct = float(projected / b.limit_usd * 100) if b.limit_usd else 100.0
+                blocked = bool(b.hard_limit and projected > b.limit_usd)
+                checks.append({**self._budget_dict(b), "spent_usd": str(spent),
+                               "projected_usd": str(projected),
+                               "percent_used": round(pct, 2), "blocked": blocked,
+                               "thresholds_crossed": [t for t in ALERT_THRESHOLDS if pct >= t]})
+        return {"allowed": not any(c["blocked"] for c in checks), "checks": checks}
+
+    def enforce_budget(self, project_id="default", user_id="default", estimated_cost=None):
+        result = self.check_budget(project_id, user_id, estimated_cost)
+        if not result["allowed"]:
+            raise BudgetExceededError(
+                f"Hard budget limit would be exceeded for project={project_id} user={user_id}: "
+                f"{result['checks']}")
+        return result
+
+    def _evaluate_budgets(self, s, project_id, user_id):
+        """Record 50/80/100% alerts once per budget+threshold (soft limits)."""
+        triggered = []
+        budgets = list(s.scalars(select(Budget).where(
+            ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
+            ((Budget.scope == "user") & (Budget.scope_id == user_id)))))
+        for b in budgets:
+            spent = self._spent_in_period(s, b)
+            if not b.limit_usd:
+                continue
+            pct = float(spent / b.limit_usd * 100)
+            for t in ALERT_THRESHOLDS:
+                if pct >= t and not s.scalar(select(Alert).where(
+                        Alert.budget_id == b.id, Alert.threshold_pct == t)):
+                    s.add(Alert(budget_id=b.id, threshold_pct=t, spent_usd=spent))
+                    triggered.append({"budget_id": b.id, "scope": b.scope,
+                                      "scope_id": b.scope_id, "threshold_pct": t,
+                                      "spent_usd": str(spent), "limit_usd": str(b.limit_usd)})
+        s.commit()
+        return triggered

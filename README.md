@@ -1,0 +1,91 @@
+# LLM Cost Tracker & Budget Guard
+
+Estimate, monitor and control LLM API spending **before** the unexpected bill:
+pre-request cost estimation + provider-reported actual usage + versioned
+pricing + soft/hard budgets, exposed over REST and MCP.
+
+Built as a portfolio MVP (OpenAI + Groq, text models only). Seed prices are
+manual configuration — verify against the provider's pricing page before
+relying on them. Provider-reported usage is not necessarily the final invoice
+(discounts, credits and taxes may differ).
+
+## Architecture
+
+```
+Developer / AI agent
+        │
+        ├── SDK wrapper (app/sdk.py) ── estimate ──► hard-budget check ──► provider call
+        │                                                              │
+        │                                                    actual usage from response
+        ├── REST API (app/main.py)                                     ▼
+        └── MCP server (app/mcp_server.py) ──► CostTracker (app/service.py)
+                                                      │
+                              Pricing engine (versioned, app/pricing.py)
+                              Token estimator (app/tokenizer.py)
+                              Cost engine, Decimal money (app/cost.py)
+                                                      │
+                              SQLAlchemy ──► PostgreSQL (SQLite for demo/tests)
+                              usage_logs · budgets · alerts
+```
+
+Key decisions: **SDK wrapper first** (a proxy adds security/latency/ops
+complexity), **manual pricing** with version history, **soft + hard limits**
+(hard enforced before the request is sent). Every usage log pins the
+`pricing_version` it was calculated with, so price changes never rewrite
+historical reports.
+
+## Acceptance criteria
+
+| ID | Requirement | Where |
+|---|---|---|
+| R1 | Model-based cost estimation | `POST /estimate`, `estimate_llm_cost` |
+| R2 | Provider-reported usage stored, estimate-vs-actual | `POST /usage`, SDK wrapper |
+| R3 | Historical pricing versions preserved | `POST /pricing`, `GET /pricing/{p}/{m}/history` |
+| R4 | REST cost/usage endpoints | FastAPI, `/docs` |
+| R5 | MCP: agent can query spending | `app/mcp_server.py` (5 tools) |
+| R6 | Budget thresholds 50/80/100%, soft + hard | `/budgets`, `/budgets/check` |
+| R7 | Automated tests for core calculations | `tests/` (pytest) |
+
+## Run
+
+```bash
+pip install -r requirements.txt
+python demo.py                      # no API key, synthetic usage, in-memory DB
+uvicorn app.main:app --reload       # REST API + Swagger at /docs
+python -m pytest -q                 # tests
+docker compose up --build           # API + PostgreSQL
+pip install "mcp[cli]" && python -m app.mcp_server   # MCP tools for agents
+```
+
+`DATABASE_URL` selects the database (default SQLite file; PostgreSQL via
+`postgresql+psycopg://...`, see `.env.example`).
+
+## SDK wrapper example
+
+```python
+from app.service import CostTracker
+from app.sdk import TrackedClient
+
+client = TrackedClient(CostTracker(), provider="groq",
+                       model="llama-3.3-70b-versatile",
+                       project_id="hr-rag", user_id="tariq")
+response = client.call(lambda: groq_client.chat.completions.create(...),
+                       prompt=prompt_text, expected_output_tokens=300)
+print(client.last_log)  # actual cost, pricing version, estimate-vs-actual
+```
+
+The wrapper never sees or stores your provider API key.
+
+## MCP tools
+
+`estimate_llm_cost` · `log_llm_usage` · `get_project_spending` ·
+`get_user_spending` · `check_budget`
+
+## Honest limits (MVP)
+
+- Text models only; no image/audio/reasoning-token pricing yet.
+- Token estimation uses tiktoken when installed, else a documented heuristic —
+  estimates are labelled, actual usage is the source of truth.
+- Pricing is manual config (no automatic provider price sync yet).
+- Alerts are recorded in the DB/API response; no email/Slack delivery yet.
+- No auth, multi-tenancy billing, or invoice reconciliation yet.
