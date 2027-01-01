@@ -27,15 +27,31 @@ class Principal:
     # (pre-v0.5 configs / migrated rows).
     tenant_id: str = "default"
     def can_tenant(self, tenant_id):
-        return self.role == "admin" or tenant_id == self.tenant_id
+        # Normalise before comparing, and a user whose stored tenant is
+        # "*" (e.g. a pre-fix " * " row) never matches any tenant:
+        # wildcard is admin-role only, never a tenant name.
+        if self.role == "admin":
+            return True
+        own = self.tenant_id.strip() if isinstance(self.tenant_id, str) else ""
+        return bool(own) and own != "*" and isinstance(tenant_id, str) \
+            and tenant_id.strip() == own
     def can_project(self, project_id):
         # Global access is a property of the admin role only, never of
         # a "*" entry in a user principal's project list — wildcard
         # membership for users is rejected at config load, and ignored
         # here as defence in depth. There is no unauthenticated bypass.
-        return self.role == "admin" or project_id in self.projects
+        if self.role == "admin":
+            return True
+        if not isinstance(project_id, str):
+            return False
+        pid = project_id.strip()
+        return pid != "*" and pid in {x.strip() for x in self.projects
+                                       if isinstance(x, str)}
     def can_user(self, user_id):
-        return self.role == "admin" or user_id == self.id
+        if self.role == "admin":
+            return True
+        return isinstance(user_id, str) and isinstance(self.id, str) \
+            and user_id.strip() == self.id.strip() and bool(self.id.strip())
 
 def _hash(key): return hashlib.sha256(key.encode()).hexdigest()
 
@@ -65,15 +81,19 @@ def _principals_cached(raw):
         projects, digest = e.get("projects"), e.get("key_sha256")
         if not isinstance(pid, str) or not pid.strip():
             raise AuthConfigError("principal id must be a non-empty string")
+        pid = pid.strip()  # normalise BEFORE duplicate/wildcard checks
         if role not in ("user", "admin"):
             raise AuthConfigError(f"principal {pid!r} has invalid role; must be 'user' or 'admin'")
         if (not isinstance(projects, list)
-                or any(not isinstance(x, str) or not x.strip() for x in projects)
-                or len(set(projects)) != len(projects)):
+                or any(not isinstance(x, str) or not x.strip() for x in projects)):
+            raise AuthConfigError(f"principal {pid!r} projects must be a list of unique non-empty strings")
+        projects = [x.strip() for x in projects]  # " * " -> "*" before checks
+        if len(set(projects)) != len(projects):
             raise AuthConfigError(f"principal {pid!r} projects must be a list of unique non-empty strings")
         tenant = e.get("tenant_id", "default")
         if not isinstance(tenant, str) or not tenant.strip():
             raise AuthConfigError(f"principal {pid!r} tenant_id must be a non-empty string")
+        tenant = tenant.strip()  # " * " -> "*" before wildcard checks
         if role == "user" and tenant == "*":
             raise AuthConfigError(
                 f"principal {pid!r} is a user: wildcard tenant '*' is not "
@@ -117,6 +137,12 @@ def _legacy_tenant():
             "wildcard '*' would grant the legacy user key global access")
     return tenant
 
+def _legacy_user_id():
+    uid = os.getenv("LLM_COST_TRACKER_USER_ID", "default").strip()
+    if not uid:
+        raise AuthConfigError("LLM_COST_TRACKER_USER_ID must be non-empty")
+    return uid
+
 def _legacy_user_projects():
     projects = tuple(p.strip() for p in os.getenv(
         "LLM_COST_TRACKER_USER_PROJECTS", "default").split(",") if p.strip())
@@ -158,7 +184,7 @@ def validate_auth_config():
             "explicit project membership; there is no auth bypass)")
     _validate_credential_uniqueness(_principals())
     _legacy_user_projects()  # legacy user key must not be wildcard-scoped
-    _legacy_tenant()
+    _legacy_tenant(); _legacy_user_id()
     return "configured"
 
 def principal_for_key(key):
@@ -166,7 +192,7 @@ def principal_for_key(key):
         return Principal("", "unconfigured")
     principals = _principals()  # validate config even for missing key / legacy keys: fail closed
     _validate_credential_uniqueness(principals)
-    _legacy_user_projects(); _legacy_tenant()
+    _legacy_user_projects(); _legacy_tenant(); _legacy_user_id()
     if not key:
         return None
     digest = _hash(key)
@@ -178,6 +204,6 @@ def principal_for_key(key):
         return Principal("admin", "admin", ("*",), "*")
     user = os.getenv("LLM_COST_TRACKER_API_KEY")
     if user and hmac.compare_digest(key, user):
-        return Principal(os.getenv("LLM_COST_TRACKER_USER_ID", "default"),
-                         "user", _legacy_user_projects(), _legacy_tenant())
+        return Principal(_legacy_user_id(), "user",
+                         _legacy_user_projects(), _legacy_tenant())
     return None

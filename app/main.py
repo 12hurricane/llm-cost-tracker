@@ -38,7 +38,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.6.1", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.6.2", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -81,24 +81,32 @@ def require_admin(principal=Depends(_principal)):
         raise HTTPException(403, "admin API key required")
     return principal
 
+def _norm(value):
+    return value.strip() if isinstance(value, str) else value
+
 def _check_project(principal, project_id):
+    project_id = _norm(project_id)  # " * " is "*", never a project name
     if not principal.can_project(project_id):
         raise HTTPException(403, "principal is not a member of this project")
+    return project_id
 
 def _tenant(principal, requested=None):
     """Resolve the tenant for a request. A user principal is pinned to
     its own tenant: asking for another tenant is 403, never silently
     honoured. Admin is global: explicit tenant_id, else None (all
     tenants) for reads / "default" for writes (handled by caller)."""
+    requested = _norm(requested)
     if principal.role == "admin":
-        return requested
-    if requested is not None and requested != principal.tenant_id:
+        return requested or None
+    if requested and not principal.can_tenant(requested):
         raise HTTPException(403, "principal cannot access another tenant")
-    return principal.tenant_id
+    return principal.tenant_id.strip()
 
 def _check_user(principal, user_id):
+    user_id = _norm(user_id)
     if not principal.can_user(user_id):
         raise HTTPException(403, "principal cannot access another user")
+    return user_id
 
 class EstimateIn(BaseModel):
     provider: str
@@ -208,12 +216,13 @@ def estimate(body: EstimateIn):
 
 @app.post("/usage", status_code=201)
 def log_usage(body: UsageIn, principal=Depends(require_user)):
-    _check_project(principal, body.project_id); _check_user(principal, body.user_id)
+    project_id = _check_project(principal, body.project_id)
+    user_id = _check_user(principal, body.user_id)
     tenant = _tenant(principal, body.tenant_id) or "default"
     return _guard(lambda: tracker.log_usage(
         body.provider, body.model, body.input_tokens, body.output_tokens,
-        cached_input_tokens=body.cached_input_tokens, project_id=body.project_id,
-        user_id=body.user_id, tenant_id=tenant,
+        cached_input_tokens=body.cached_input_tokens, project_id=project_id,
+        user_id=user_id, tenant_id=tenant,
         estimated_input_tokens=body.estimated_input_tokens,
         estimated_cost=body.estimated_cost_usd,
         idempotency_key=body.idempotency_key))
@@ -222,8 +231,8 @@ def log_usage(body: UsageIn, principal=Depends(require_user)):
 @app.get("/usage")
 def list_usage(project_id: str | None = None, user_id: str | None = None, limit: int = 100,
                tenant_id: str | None = None, principal=Depends(require_user)):
-    if project_id: _check_project(principal, project_id)
-    if user_id: _check_user(principal, user_id)
+    if project_id: project_id = _check_project(principal, project_id)
+    if user_id: user_id = _check_user(principal, user_id)
     allowed = None if principal.role == "admin" else list(principal.projects)
     return tracker.list_usage(project_id, user_id, limit, project_ids=allowed,
                               tenant_id=_tenant(principal, tenant_id))
@@ -232,7 +241,7 @@ def list_usage(project_id: str | None = None, user_id: str | None = None, limit:
 @app.get("/spending/project/{project_id}")
 def project_spending(project_id: str, tenant_id: str | None = None,
                      principal=Depends(require_user)):
-    _check_project(principal, project_id)
+    project_id = _check_project(principal, project_id)
     return tracker.spending("project", project_id,
                             tenant_id=_tenant(principal, tenant_id))
 
@@ -240,16 +249,17 @@ def project_spending(project_id: str, tenant_id: str | None = None,
 @app.get("/spending/user/{user_id}")
 def user_spending(user_id: str, tenant_id: str | None = None,
                   principal=Depends(require_user)):
-    _check_user(principal, user_id)
+    user_id = _check_user(principal, user_id)
     return tracker.spending("user", user_id,
                             tenant_id=_tenant(principal, tenant_id))
 
 
 @app.post("/budgets", status_code=201, dependencies=[Depends(require_admin)])
 def set_budget(body: BudgetIn):
-    return _guard(lambda: tracker.set_budget(body.scope, body.scope_id, body.limit_usd,
-                                             body.period, body.hard_limit,
-                                             tenant_id=body.tenant_id))
+    return _guard(lambda: tracker.set_budget(body.scope, _norm(body.scope_id),
+                                             body.limit_usd, body.period,
+                                             body.hard_limit,
+                                             tenant_id=_norm(body.tenant_id)))
 
 
 @app.get("/budgets")
@@ -265,7 +275,8 @@ def budgets(tenant_id: str | None = None, principal=Depends(require_user)):
 def check_budget(project_id: str = "default", user_id: str = "default",
                  estimated_cost_usd: str | None = None,
                  tenant_id: str | None = None, principal=Depends(require_user)):
-    _check_project(principal, project_id); _check_user(principal, user_id)
+    project_id = _check_project(principal, project_id)
+    user_id = _check_user(principal, user_id)
     return tracker.check_budget(project_id, user_id, estimated_cost_usd,
                                 tenant_id=_tenant(principal, tenant_id) or "default")
 

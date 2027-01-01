@@ -34,8 +34,14 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
         raise ValueError("tenant_id must be a non-empty string")
     if not isinstance(principal_id, str) or not principal_id.strip():
         raise ValueError("principal_id must be a non-empty string")
+    # Normalise every identifier BEFORE any wildcard/duplicate check:
+    # " * " must be seen as "*", never stored as a wildcard tenant.
+    tenant_id, principal_id = tenant_id.strip(), principal_id.strip()
     projects = list(projects or [])
-    if any(not isinstance(x, str) or not x.strip() for x in projects) or len(set(projects)) != len(projects):
+    if any(not isinstance(x, str) or not x.strip() for x in projects):
+        raise ValueError("projects must be unique non-empty strings")
+    projects = [x.strip() for x in projects]
+    if len(set(projects)) != len(projects):
         raise ValueError("projects must be unique non-empty strings")
     if role == "user":
         if tenant_id == "*":
@@ -47,7 +53,7 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
         # admin). Reject a named tenant / explicit project list rather
         # than silently ignoring restrictions the creator may believe
         # apply: global scope must be stated explicitly.
-        if tenant_id.strip() != "*":
+        if tenant_id != "*":
             raise ValueError(
                 "admin keys are global: tenant_id must be '*' "
                 "(tenant-scoped admin keys are not supported)")
@@ -60,7 +66,7 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
         expires_at = _aware(expires_at)
         if expires_at <= _now():
             raise ValueError("expires_at must be in the future")
-    return tenant_id.strip(), principal_id.strip(), projects, expires_at
+    return tenant_id, principal_id, projects, expires_at
 
 def _meta(row):
     return {"key_id": row.key_id, "tenant_id": row.tenant_id,
@@ -98,7 +104,8 @@ def create_api_key(sessions, tenant_id, principal_id, role="user",
 def list_api_keys(sessions, tenant_id=None):
     with sessions() as s:
         q = select(ApiKey).order_by(ApiKey.id)
-        if tenant_id: q = q.where(ApiKey.tenant_id == tenant_id)
+        if tenant_id and tenant_id.strip():
+            q = q.where(ApiKey.tenant_id == tenant_id.strip())
         return [_meta(r) for r in s.scalars(q)]
 
 def _revoke_once(sessions, key_id):
@@ -133,7 +140,13 @@ def _rotate_once(sessions, key_id, created_by="admin"):
         # global instead of perpetuating the misleading scope.
         tenant = "*" if old.role == "admin" else old.tenant_id
         projects = ["*"] if old.role == "admin" else json.loads(old.projects or "[]")
-        row, plaintext = _new_row(tenant, old.principal_id, old.role, projects,
+        try:  # never perpetuate a pre-fix wildcard user row
+            tenant, principal_id, projects, _ = _validate(
+                tenant, old.principal_id, old.role, projects, None)
+        except ValueError as e:
+            s.rollback()
+            raise ApiKeyConflict(f"cannot rotate key with invalid scope: {e}")
+        row, plaintext = _new_row(tenant, principal_id, old.role, projects,
                                   _aware(old.expires_at), created_by)
         s.add(row); s.commit(); s.refresh(row)
         out = _meta(row)
@@ -169,9 +182,19 @@ def principal_for_db_key(sessions, presented):
         if row.last_used_at is None or (now - _aware(row.last_used_at)).total_seconds() > 60:
             s.execute(update(ApiKey).where(ApiKey.id == row.id)
                       .values(last_used_at=now)); s.commit()
-        return Principal(row.principal_id, row.role,
-                         tuple(json.loads(row.projects or "[]")),
-                         "*" if row.role == "admin" else row.tenant_id)
+        # Defence in depth vs pre-fix rows: normalise stored ids and
+        # fail closed if a user row carries a wildcard tenant/project.
+        tenant = row.tenant_id.strip() if isinstance(row.tenant_id, str) else ""
+        projects = tuple(x.strip() for x in json.loads(row.projects or "[]")
+                         if isinstance(x, str) and x.strip())
+        principal_id = row.principal_id.strip() \
+            if isinstance(row.principal_id, str) else ""
+        if not principal_id:
+            return False
+        if row.role == "user" and (not tenant or tenant == "*" or "*" in projects):
+            return False
+        return Principal(principal_id, row.role, projects,
+                         "*" if row.role == "admin" else tenant)
 
 
 def _retry_locked(fn):

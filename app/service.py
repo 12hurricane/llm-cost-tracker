@@ -17,6 +17,12 @@ from .tokenizer import estimate_tokens
 
 ALERT_THRESHOLDS = (50, 80, 100)
 
+def _norm_id(value):
+    """Identifiers are stored/compared trimmed, so " acme " can never
+    become a distinct tenant/project/user from "acme" (and " * " is
+    seen as the wildcard it is, never as a name)."""
+    return value.strip() if isinstance(value, str) else value
+
 
 class BudgetExceededError(RuntimeError):
     pass
@@ -104,6 +110,8 @@ class CostTracker:
         budget enforcement happens pre-request via reserve_budget/SDK, a
         direct log records spend that already happened. With an
         idempotency_key, a retry returns the original log, never a copy."""
+        project_id, user_id, tenant_id = (_norm_id(project_id),
+                                          _norm_id(user_id), _norm_id(tenant_id))
         validate_tokens(input_tokens, output_tokens, cached_input_tokens,
                         *( () if estimated_input_tokens is None
                            else (estimated_input_tokens,)))
@@ -182,6 +190,10 @@ class CostTracker:
                    tenant_id="default"):
         # tenant_id=None is the explicit admin/global view; callers for
         # a user principal must pass that principal's tenant.
+        project_id, user_id, tenant_id = (_norm_id(project_id),
+                                          _norm_id(user_id), _norm_id(tenant_id))
+        if project_ids is not None:
+            project_ids = [_norm_id(x) for x in project_ids]
         with self._sessions() as s:
             q = select(UsageLog).order_by(UsageLog.id.desc()).limit(limit)
             if tenant_id is not None:
@@ -210,6 +222,7 @@ class CostTracker:
 
     # ---- spending --------------------------------------------------------
     def spending(self, scope: str, scope_id: str, tenant_id="default") -> dict:
+        scope_id, tenant_id = _norm_id(scope_id), _norm_id(tenant_id)
         col = UsageLog.project_id if scope == "project" else UsageLog.user_id
         with self._sessions() as s:
             total, requests, inp, out = s.execute(
@@ -226,6 +239,7 @@ class CostTracker:
     # ---- R6: budgets, soft + hard ---------------------------------------
     def set_budget(self, scope, scope_id, limit_usd, period="monthly", hard_limit=False,
                    tenant_id="default") -> dict:
+        scope_id, tenant_id = _norm_id(scope_id), _norm_id(tenant_id)
         if scope not in ("project", "user"):
             raise ValueError("scope must be 'project' or 'user'")
         if period not in ("daily", "monthly"):
@@ -258,6 +272,7 @@ class CostTracker:
                 continue  # concurrent insert won; retry as update
 
     def list_budgets(self, tenant_id="default"):
+        tenant_id = _norm_id(tenant_id)
         # tenant_id=None: explicit admin/global view.
         with self._sessions() as s:
             q = select(Budget)
@@ -301,6 +316,8 @@ class CostTracker:
         rows on PostgreSQL for multi-process safety (SQLite ignores FOR UPDATE).
         Pins provider/model/pricing_version: settlement prices actual usage
         with exactly that version, even if pricing changes mid-request."""
+        project_id, user_id, tenant_id = (_norm_id(project_id),
+                                          _norm_id(user_id), _norm_id(tenant_id))
         est = validate_money(estimated_cost, "estimated_cost")
         if provider is not None and model is not None and pricing_version is None:
             pricing_version = self.pricing.current(provider, model).version
@@ -581,6 +598,8 @@ class CostTracker:
     def check_budget(self, project_id="default", user_id="default",
                      estimated_cost=None, tenant_id="default") -> dict:
         """Pre-request check. Hard limit + estimate over limit => blocked."""
+        project_id, user_id, tenant_id = (_norm_id(project_id),
+                                          _norm_id(user_id), _norm_id(tenant_id))
         est = validate_money(estimated_cost, "estimated_cost") if estimated_cost is not None else Decimal(0)
         checks = []
         with self._sessions() as s:

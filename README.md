@@ -504,3 +504,21 @@ Admin endpoints require an explicit `admin` principal.
   `api_keys` are a last resort for an authorised operator only.
 - Honest limits unchanged: no rate limiting or key-management audit
   trail yet; MCP remains trusted local stdio only.
+
+## v0.6.2 — Whitespace wildcard bypass fix
+
+- **Identifiers are normalised before every wildcard check.**
+  Previously a user API key created with `tenant_id: " * "` passed
+  the wildcard check, was stored trimmed as `"*"`, and matched every
+  tenant. Now tenant/project/principal ids are trimmed first — in DB
+  key creation, env principals, legacy env config, REST request ids
+  and the service layer — so `" * "` is seen as `"*"` and rejected
+  for users (400 / fail-closed 503), while padded ordinary ids
+  (`" acme "`) are stored and matched as `acme`.
+- **Defence in depth for pre-fix rows:** a stored user key whose
+  tenant/project is `"*"` (however it got there) fails authentication
+  (401, no env fallback) and cannot be rotated; `Principal`
+  checks likewise never treat a user wildcard as access.
+- Honest limits unchanged: admins are global root credentials, no
+  rate limiting or key-management audit trail yet; MCP remains
+  trusted local stdio only.
