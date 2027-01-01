@@ -55,10 +55,12 @@ python demo.py                      # no API key, synthetic usage, in-memory DB
 uvicorn app.main:app --reload       # REST API + Swagger at /docs
 python -m pytest -q -m "not postgres"   # SQLite unit tests
 # PostgreSQL integration/concurrency tests (real PG, independent engines).
-# DESTRUCTIVE: tables are dropped per test. Safety guard requires explicit
-# opt-in AND a clearly-named disposable test database (e.g. *_test);
-# production-like names are rejected before any DROP (tests/pg_test_safety.py):
-ALLOW_DESTRUCTIVE_PG_TESTS=1 TEST_DATABASE_URL=postgresql+psycopg://costtracker:pass@localhost:5432/llm_cost_tracker_test \
+# DESTRUCTIVE: tables are dropped per test. The safety guard
+# (tests/pg_test_safety.py) requires explicit opt-in, a loopback /
+# allowlisted host, a clearly-named disposable test database, and a
+# least-privilege (non-superuser, non-owner) test role — verified
+# against the live server before any DROP:
+ALLOW_DESTRUCTIVE_PG_TESTS=1 TEST_DATABASE_URL=postgresql+psycopg://lct_test:pass@localhost:5432/llm_cost_tracker_test \
   python -m pytest -q -m postgres
 docker compose up --build           # API + PostgreSQL
 pip install "mcp[cli]" && python -m app.mcp_server   # MCP tools for agents
@@ -862,3 +864,37 @@ anchor the verify endpoint's `head_hash` outside the database
 and compare later. No external infrastructure is added by default.
 No secrets enter the chain: hashed fields are the same allowlisted
 audit metadata as before.
+
+## v0.9.6 — PostgreSQL destructive-test safety hardening
+
+The PostgreSQL integration tests drop every table per test, and a
+test-like database name alone does not prove a server is disposable.
+`tests/pg_test_safety.py` now requires, before any destructive SQL:
+
+1. Explicit opt-in (`ALLOW_DESTRUCTIVE_PG_TESTS=1`).
+2. A strict host allowlist: loopback (`localhost`/`127.0.0.1`/`::1`),
+   a Unix socket under `/tmp`, or an exact hostname listed in
+   `PG_TEST_ALLOWED_HOSTS` (comma-separated, no wildcards). Unknown
+   and private-network hosts are rejected by default; known
+   managed/cloud suffixes (RDS, Azure, Neon, Supabase, ...) are
+   rejected even if allowlisted. Query parameters that could
+   retarget the connection (`hostaddr`, `dbname`, `user`,
+   `service`, `options`, ...) and multi-host failover lists are
+   rejected, so a misleading URL cannot smuggle in another target.
+3. A clearly test-named database with no production-like token.
+4. A least-privilege login: privileged names (`postgres`, `admin`,
+   `rdsadmin`, ...) are rejected in the URL, and the live role is
+   verified before the first DROP — not superuser, `CREATEDB`,
+   `CREATEROLE`, `REPLICATION` or `BYPASSRLS`, no
+   `pg_read_all_data`/`pg_write_all_data`, and not the database
+   owner. URL validation fails before a connection is opened, so
+   no destructive SQL can execute after a validation failure
+   (covered by regression tests with malicious/misleading URLs).
+
+CI provisions an isolated `postgres:16` service container per job;
+its bootstrap superuser is used only to create the restricted
+`lct_test` role (`NOSUPERUSER NOCREATEDB NOCREATEROLE
+NOREPLICATION NOBYPASSRLS`, `CONNECT`/`CREATE` on the test database
+and `CREATE`/`USAGE` on `public`), and the tests connect only as
+that role. Locally, provision the same role in a disposable
+instance before running `-m postgres`.
