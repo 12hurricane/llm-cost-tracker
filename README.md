@@ -670,7 +670,10 @@ implementation, then regression tests.
   instead of silently disabling limiting. Recovery: fix the
   configuration / restore database connectivity and restart; no
   manual bucket reset is needed (windows expire on their own, and
-  expired buckets are cleaned up opportunistically).
+  expired buckets are cleaned up opportunistically — cleanup is
+  scope-aware: a hit only deletes its own scope's expired buckets,
+  so scopes with different window durations can never reset each
+  other's still-active limit).
 - Honest limits: fixed windows allow a burst across a window
   boundary (up to 2× the limit briefly); admins remain global root
   credentials; MCP remains single-principal local stdio (its

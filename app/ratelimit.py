@@ -74,10 +74,15 @@ def _hit_once(sessions, scope, subject, limit, window, now):
     window_start = int(now // window) * window
     subject_hash = hashlib.sha256(subject.encode()).hexdigest()
     with sessions() as s:
-        # Opportunistic cleanup of expired buckets (same transaction).
+        # Opportunistic cleanup of expired buckets (same transaction),
+        # scoped to THIS scope only: scopes may have different window
+        # durations, so this scope's cutoff must never delete another
+        # scope's still-active bucket and reset its limit early. Each
+        # scope cleans up its own expired buckets on its own hits.
         s.execute(text(
-            "DELETE FROM rate_limit_buckets WHERE window_start < :cutoff"),
-            {"cutoff": window_start - window})
+            "DELETE FROM rate_limit_buckets"
+            " WHERE scope = :scope AND window_start < :cutoff"),
+            {"scope": scope, "cutoff": window_start - window})
         count = s.execute(text(
             "INSERT INTO rate_limit_buckets (scope, subject, window_start, hits)"
             " VALUES (:scope, :subject, :ws, 1)"

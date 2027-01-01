@@ -120,3 +120,60 @@ def test_concurrent_hits_atomic_counts(tmp_path, monkeypatch):
             text("SELECT subject FROM rate_limit_buckets"))]
     assert subjects and all(len(x) == 64 for x in subjects)
     assert "198.51.100.7" not in subjects
+
+def _buckets(factory):
+    with factory() as s:
+        return {(r[0], r[1]): r[2] for r in s.execute(text(
+            "SELECT scope, window_start, hits FROM rate_limit_buckets"))}
+
+def _set_windows(monkeypatch, auth_win, admin_win):
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX", "1000")
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_WINDOW_SECONDS", str(auth_win))
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_MAX", "1000")
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WINDOW_SECONDS", str(admin_win))
+
+def test_cleanup_never_deletes_other_scope_active_bucket(monkeypatch):
+    # Case A: auth window 3600, admin window 60. An admin hit must not
+    # delete the still-active auth bucket (old global cleanup did).
+    factory = make_session_factory("sqlite:///:memory:")
+    _set_windows(monkeypatch, 3600, 60)
+    now = 3600 * 1000 + 1800  # mid auth-window
+    assert ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=now)[0] == 1
+    assert ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=now)[0] == 2
+    ratelimit.hit(factory, "admin_key_ops", "ops|198.51.100.7", now=now)
+    buckets = _buckets(factory)
+    assert buckets[("auth_fail", 3600 * 1000)] == 2  # unchanged
+    # Same subject in both scopes stays independent.
+    ratelimit.hit(factory, "admin_key_ops", "198.51.100.7", now=now)
+    buckets = _buckets(factory)
+    assert buckets[("auth_fail", 3600 * 1000)] == 2
+    assert buckets[("admin_key_ops", now)] == 1
+    # Case B (reverse): auth window 60, admin window 3600. An auth hit
+    # must not delete the still-active admin bucket.
+    factory = make_session_factory("sqlite:///:memory:")
+    _set_windows(monkeypatch, 60, 3600)
+    assert ratelimit.hit(factory, "admin_key_ops", "ops|198.51.100.7", now=now)[0] == 1
+    assert ratelimit.hit(factory, "admin_key_ops", "ops|198.51.100.7", now=now)[0] == 2
+    ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=now)
+    assert _buckets(factory)[("admin_key_ops", 3600 * 1000)] == 2
+
+def test_cleanup_removes_only_own_expired_buckets(monkeypatch):
+    factory = make_session_factory("sqlite:///:memory:")
+    _set_windows(monkeypatch, 60, 3600)
+    now = 3600 * 1000 + 1800
+    ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=now)
+    ratelimit.hit(factory, "admin_key_ops", "ops", now=now)
+    # Two auth windows later: own expired auth bucket cleaned, current
+    # kept; admin bucket (still active in its 3600s window) untouched.
+    later = now + 120
+    ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=later)
+    buckets = _buckets(factory)
+    assert ("auth_fail", now) not in buckets
+    assert buckets[("auth_fail", later)] == 1
+    assert buckets[("admin_key_ops", 3600 * 1000)] == 1
+    # Admin's own expired bucket is cleaned on a later admin hit.
+    much_later = 3600 * 1000 + 7200
+    ratelimit.hit(factory, "admin_key_ops", "ops", now=much_later)
+    buckets = _buckets(factory)
+    assert ("admin_key_ops", 3600 * 1000) not in buckets
+    assert buckets[("admin_key_ops", much_later)] == 1

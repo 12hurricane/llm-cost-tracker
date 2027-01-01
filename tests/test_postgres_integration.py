@@ -934,3 +934,30 @@ def test_pg_rate_limit_atomic_across_workers(pg, monkeypatch):
     r = c.get("/models", headers={"X-API-Key": "wrong"})
     assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1
     assert c.get("/models", headers={"X-API-Key": "ops-key"}).status_code == 200
+
+
+def test_pg_rate_limit_cleanup_scope_aware(pg, monkeypatch):
+    """Cleanup in one scope never deletes another scope's active
+    bucket, in both window directions, on PostgreSQL."""
+    from app import ratelimit
+    factory = pg().session_factory
+    now = 3600 * 1000 + 1800
+    def buckets():
+        with factory() as s:
+            return {(r[0], r[1]): r[2] for r in s.execute(text(
+                "SELECT scope, window_start, hits FROM rate_limit_buckets"))}
+    def windows(auth_win, admin_win):
+        monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_MAX", "1000")
+        monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_WINDOW_SECONDS", str(auth_win))
+        monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_MAX", "1000")
+        monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WINDOW_SECONDS", str(admin_win))
+    windows(3600, 60)  # Case A
+    ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=now)
+    ratelimit.hit(factory, "auth_fail", "198.51.100.7", now=now)
+    ratelimit.hit(factory, "admin_key_ops", "ops", now=now)
+    assert buckets()[("auth_fail", 3600 * 1000)] == 2
+    windows(60, 3600)  # Case B, fresh subject
+    ratelimit.hit(factory, "admin_key_ops", "ops2", now=now)
+    ratelimit.hit(factory, "admin_key_ops", "ops2", now=now)
+    ratelimit.hit(factory, "auth_fail", "198.51.100.8", now=now)
+    assert buckets()[("admin_key_ops", 3600 * 1000)] == 2
