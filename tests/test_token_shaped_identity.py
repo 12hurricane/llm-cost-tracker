@@ -63,8 +63,9 @@ def test_historical_token_identity_withheld_and_fails_closed():
                                principal_id="alice", role="user",
                                projects=["p1"], created_by="ops")
     with sessions() as s:
-        s.add(ApiKeyAuditEvent(
-            event_type="created", key_id=k["key_id"], tenant_id=TOKEN,
+        s.add(ApiKeyAuditEvent(sequence=999, prev_hash='a'*64,
+            event_hash='b'*64,
+                        event_type="created", key_id=k["key_id"], tenant_id=TOKEN,
             principal_id="sk-" + TOKEN, role="user", actor_id=TOKEN,
             detail="{}"))
         row = s.scalar(select(ApiKey))
