@@ -775,3 +775,31 @@ or corrupted row with any other key_id is returned as `[withheld]`.
 - Exposed on stale-reservation listing/sweep, mark/reconcile
   responses, and the settled reservation summary. The reconcile API
   accepts an optional bounded `reason_code` (invalid → 400).
+
+## v0.9.3 — rate-limit coverage expansion
+
+Endpoint coverage matrix (all limits DB-backed/atomic as in v0.9.0,
+429 + `Retry-After`, 503 fail-closed on bad config/backend outage,
+subjects SHA-256 hashed, `X-Forwarded-For` only behind
+`LLM_COST_TRACKER_TRUSTED_PROXY=1`):
+
+| Scope | Endpoints | Subject | Default |
+|---|---|---|---|
+| `auth_fail` | auth failures, non-admin on admin endpoints | client IP | 20/300s |
+| `admin_key_ops` | `POST /api-keys`, revoke, rotate | admin principal + client | 30/300s |
+| `admin_write` | `POST /pricing`, `POST /budgets`, recovery sweep, reconcile | tenant (where named) + admin principal + client | 60/300s |
+| `admin_read` | `GET /api-keys`, audit-events, stale reservations | tenant (where named) + admin principal + client | 120/300s |
+| `usage_ingest` | `POST /usage` | tenant + principal | 600/60s |
+| `query` | `POST /estimate`, `GET /usage`, spending, budgets list/check | tenant + principal | 300/300s |
+
+Each scope is configurable via
+`LLM_COST_TRACKER_RATE_LIMIT_<SCOPE>_MAX` /
+`..._<SCOPE>_WINDOW_SECONDS` (see `.env.example`). Blocked
+operations do not run. Per-tenant subjects mean one tenant cannot
+exhaust another tenant's ingestion/query quota; admin global reads
+bucket under `*` unless a tenant is named. Not limited: `/health`,
+`/ready`, `GET /models`, pricing history (cheap reads; auth failures
+on them still consume `auth_fail`). MCP is unchanged (local stdio,
+operator-configured credential). Remaining gaps: no request-body/
+prompt size caps or per-tenant storage quotas yet; fixed-window
+boundary bursts as noted in v0.9.0.

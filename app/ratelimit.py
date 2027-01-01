@@ -1,4 +1,5 @@
-"""DB-backed rate limiting (v0.9): auth failures + admin key ops.
+"""DB-backed rate limiting (v0.9, expanded v0.9.3): auth failures,
+admin key/write/read ops, usage ingestion and expensive queries.
 
 State lives in the shared database (PostgreSQL in production), NOT in
 process memory, so every worker/instance enforces the same limit.
@@ -30,6 +31,17 @@ _SCOPES = {
                   "LLM_COST_TRACKER_RATE_LIMIT_AUTH_FAIL_WINDOW_SECONDS", 300),
     "admin_key_ops": ("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_MAX", 30,
                       "LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WINDOW_SECONDS", 300),
+    # v0.9.3 coverage expansion. Subjects are per tenant+principal
+    # (usage/query) or per admin principal+client (admin read/write),
+    # so one tenant/principal cannot exhaust another's quota.
+    "admin_write": ("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WRITE_MAX", 60,
+                    "LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WRITE_WINDOW_SECONDS", 300),
+    "admin_read": ("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_READ_MAX", 120,
+                   "LLM_COST_TRACKER_RATE_LIMIT_ADMIN_READ_WINDOW_SECONDS", 300),
+    "usage_ingest": ("LLM_COST_TRACKER_RATE_LIMIT_USAGE_INGEST_MAX", 600,
+                     "LLM_COST_TRACKER_RATE_LIMIT_USAGE_INGEST_WINDOW_SECONDS", 60),
+    "query": ("LLM_COST_TRACKER_RATE_LIMIT_QUERY_MAX", 300,
+              "LLM_COST_TRACKER_RATE_LIMIT_QUERY_WINDOW_SECONDS", 300),
 }
 
 

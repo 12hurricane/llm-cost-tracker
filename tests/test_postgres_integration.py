@@ -1258,3 +1258,39 @@ def test_pg_reconciliation_metadata_migration_and_lifecycle(pg):
     assert log["reservation"]["reconciliation_attempt_count"] == 2
     assert rows("SELECT status FROM budget_reservations WHERE id=:i",
                 i=rid)[0][0] == "settled"
+
+
+def test_pg_rate_limit_expanded_scopes(pg, monkeypatch):
+    """v0.9.3: new scopes share one DB bucket across workers on
+    PostgreSQL; per-tenant subjects stay independent; endpoint 429."""
+    from fastapi.testclient import TestClient
+    import app.main as main
+    from app import ratelimit
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_USAGE_INGEST_MAX", "1000")
+    trackers = [pg() for _ in range(4)]
+    fns = [lambda t=t: [ratelimit.hit(t.session_factory, "usage_ingest",
+                                      "acme|alice")[0] for _ in range(5)]
+           for t in trackers]
+    results, errors = run_concurrent(fns)
+    assert not any(errors), errors
+    assert sorted(c for batch in results for c in batch) == list(range(1, 21))
+    # Another tenant's subject is a separate bucket.
+    assert ratelimit.hit(trackers[0].session_factory, "usage_ingest",
+                         "globex|bob")[0] == 1
+    for v in ("LLM_COST_TRACKER_API_KEY", "LLM_COST_TRACKER_ADMIN_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", json.dumps([
+        {"id": "ops", "role": "admin", "projects": ["*"],
+         "key_sha256": hashlib.sha256(b"ops-key").hexdigest()}]))
+    monkeypatch.setenv("LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WRITE_MAX", "2")
+    monkeypatch.setenv(
+        "LLM_COST_TRACKER_RATE_LIMIT_ADMIN_WRITE_WINDOW_SECONDS", "60")
+    main.tracker = pg()
+    c = TestClient(main.app)
+    body = {"provider": "openai", "model": "gpt-4o",
+            "input_per_1m": "2.50", "output_per_1m": "10.00"}
+    hdr = {"X-API-Key": "ops-key"}
+    assert c.post("/pricing", json=body, headers=hdr).status_code == 201
+    assert c.post("/pricing", json=body, headers=hdr).status_code == 201
+    r = c.post("/pricing", json=body, headers=hdr)
+    assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1

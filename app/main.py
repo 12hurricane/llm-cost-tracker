@@ -40,7 +40,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.9.2", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.9.3", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -128,6 +128,18 @@ def _admin_key_op(request, principal):
     client, before the operation runs."""
     _rate_limit("admin_key_ops",
                 f"{principal.id}|{_client_ip(request)}")
+
+def _admin_op(request, principal, scope, tenant=None):
+    """v0.9.3: pricing/budget/recovery writes and admin list reads,
+    per admin principal + client (+ tenant where the op names one),
+    counted before the operation runs; blocked ops do not run."""
+    _rate_limit(scope, f"{tenant or '*'}|{principal.id}|{_client_ip(request)}")
+
+def _tenant_op(principal, scope, tenant):
+    """v0.9.3: usage ingestion / expensive queries per tenant +
+    principal, so one tenant cannot exhaust another tenant's quota.
+    Admin global reads bucket under '*' unless a tenant is named."""
+    _rate_limit(scope, f"{tenant or '*'}|{principal.id}")
 
 def _norm(value):
     return value.strip() if isinstance(value, str) else value
@@ -239,9 +251,11 @@ def models():
             for p in tracker.pricing.all_current()]
 
 
-@app.post("/pricing", status_code=201, dependencies=[Depends(require_admin)])
-def add_pricing(body: PricingIn):
+@app.post("/pricing", status_code=201)
+def add_pricing(body: PricingIn, request: Request,
+                principal=Depends(require_admin)):
     """Manual pricing update: creates a NEW version, history is preserved."""
+    _admin_op(request, principal, "admin_write")
     p = _guard(lambda: tracker.pricing.add_version(
         body.provider, body.model, body.input_per_1m, body.output_per_1m,
         body.cached_input_per_1m))
@@ -257,8 +271,9 @@ def pricing_history(provider: str, model: str):
             for p in tracker.pricing.history(provider, model)]
 
 
-@app.post("/estimate", dependencies=[Depends(require_user)])
-def estimate(body: EstimateIn):
+@app.post("/estimate")
+def estimate(body: EstimateIn, principal=Depends(require_user)):
+    _tenant_op(principal, "query", _tenant(principal))
     return _guard(lambda: tracker.estimate(body.provider, body.model, prompt=body.prompt,
                                            expected_output_tokens=body.expected_output_tokens,
                                            input_tokens=body.input_tokens))
@@ -269,6 +284,7 @@ def log_usage(body: UsageIn, principal=Depends(require_user)):
     project_id = _check_project(principal, body.project_id)
     user_id = _check_user(principal, body.user_id)
     tenant = _tenant(principal, body.tenant_id) or "default"
+    _tenant_op(principal, "usage_ingest", tenant)
     return _guard(lambda: tracker.log_usage(
         body.provider, body.model, body.input_tokens, body.output_tokens,
         cached_input_tokens=body.cached_input_tokens, project_id=project_id,
@@ -284,28 +300,34 @@ def list_usage(project_id: str | None = None, user_id: str | None = None, limit:
     if project_id: project_id = _check_project(principal, project_id)
     if user_id: user_id = _check_user(principal, user_id)
     allowed = None if principal.role == "admin" else list(principal.projects)
+    tenant = _tenant(principal, tenant_id)
+    _tenant_op(principal, "query", tenant)
     return tracker.list_usage(project_id, user_id, limit, project_ids=allowed,
-                              tenant_id=_tenant(principal, tenant_id))
+                              tenant_id=tenant)
 
 
 @app.get("/spending/project/{project_id}")
 def project_spending(project_id: str, tenant_id: str | None = None,
                      principal=Depends(require_user)):
     project_id = _check_project(principal, project_id)
-    return tracker.spending("project", project_id,
-                            tenant_id=_tenant(principal, tenant_id))
+    tenant = _tenant(principal, tenant_id)
+    _tenant_op(principal, "query", tenant)
+    return tracker.spending("project", project_id, tenant_id=tenant)
 
 
 @app.get("/spending/user/{user_id}")
 def user_spending(user_id: str, tenant_id: str | None = None,
                   principal=Depends(require_user)):
     user_id = _check_user(principal, user_id)
-    return tracker.spending("user", user_id,
-                            tenant_id=_tenant(principal, tenant_id))
+    tenant = _tenant(principal, tenant_id)
+    _tenant_op(principal, "query", tenant)
+    return tracker.spending("user", user_id, tenant_id=tenant)
 
 
-@app.post("/budgets", status_code=201, dependencies=[Depends(require_admin)])
-def set_budget(body: BudgetIn):
+@app.post("/budgets", status_code=201)
+def set_budget(body: BudgetIn, request: Request,
+               principal=Depends(require_admin)):
+    _admin_op(request, principal, "admin_write", _norm(body.tenant_id))
     if not valid_identity(_norm(body.scope_id)) or \
             not valid_identity(_norm(body.tenant_id)):
         raise HTTPException(400, "scope_id and tenant_id must be safe identifiers")
@@ -317,7 +339,9 @@ def set_budget(body: BudgetIn):
 
 @app.get("/budgets")
 def budgets(tenant_id: str | None = None, principal=Depends(require_user)):
-    rows = tracker.list_budgets(tenant_id=_tenant(principal, tenant_id))
+    tenant = _tenant(principal, tenant_id)
+    _tenant_op(principal, "query", tenant)
+    rows = tracker.list_budgets(tenant_id=tenant)
     if principal.role == "admin":
         return rows
     return [b for b in rows if (b["scope"] == "project" and principal.can_project(b["scope_id"]))
@@ -330,8 +354,10 @@ def check_budget(project_id: str = "default", user_id: str = "default",
                  tenant_id: str | None = None, principal=Depends(require_user)):
     project_id = _check_project(principal, project_id)
     user_id = _check_user(principal, user_id)
+    tenant = _tenant(principal, tenant_id) or "default"
+    _tenant_op(principal, "query", tenant)
     return tracker.check_budget(project_id, user_id, estimated_cost_usd,
-                                tenant_id=_tenant(principal, tenant_id) or "default")
+                                tenant_id=tenant)
 
 
 class ReconcileIn(BaseModel):
@@ -348,16 +374,20 @@ class ReconcileIn(BaseModel):
     confirm_not_billed: bool = False
 
 
-@app.get("/reservations/stale", dependencies=[Depends(require_admin)])
-def stale_reservations(older_than_seconds: float = 3600,
-                       limit: int = 100, offset: int = 0):
+@app.get("/reservations/stale")
+def stale_reservations(request: Request, older_than_seconds: float = 3600,
+                       limit: int = 100, offset: int = 0,
+                       principal=Depends(require_admin)):
     """Unresolved holds past the threshold. Listing changes nothing."""
+    _admin_op(request, principal, "admin_read")
     return _guard(lambda: tracker.list_stale_reservations(
         older_than_seconds, limit=limit, offset=offset))
 
 
-@app.post("/reservations/recovery/sweep", dependencies=[Depends(require_admin)])
-def recovery_sweep(older_than_seconds: float = 3600, batch_size: int = 100):
+@app.post("/reservations/recovery/sweep")
+def recovery_sweep(request: Request, older_than_seconds: float = 3600,
+                   batch_size: int = 100, principal=Depends(require_admin)):
+    _admin_op(request, principal, "admin_write")
     """Flag one atomic batch of stale holds reconciliation_required;
     repeat while has_more. Never auto-releases: the provider may
     already have billed."""
@@ -365,9 +395,10 @@ def recovery_sweep(older_than_seconds: float = 3600, batch_size: int = 100):
         older_than_seconds, batch_size=batch_size))
 
 
-@app.post("/reservations/{reservation_id}/reconcile",
-          dependencies=[Depends(require_admin)])
-def reconcile(reservation_id: int, body: ReconcileIn):
+@app.post("/reservations/{reservation_id}/reconcile")
+def reconcile(reservation_id: int, body: ReconcileIn, request: Request,
+              principal=Depends(require_admin)):
+    _admin_op(request, principal, "admin_write")
     return _guard(lambda: tracker.reconcile_reservation(
         reservation_id, body.action, provider=body.provider, model=body.model,
         input_tokens=body.input_tokens, output_tokens=body.output_tokens,
@@ -397,16 +428,20 @@ def create_api_key(body: ApiKeyIn, request: Request,
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-@app.get("/api-keys", dependencies=[Depends(require_admin)])
-def list_api_keys(tenant_id: str | None = None):
+@app.get("/api-keys")
+def list_api_keys(request: Request, tenant_id: str | None = None,
+                  principal=Depends(require_admin)):
     """Admin only. Metadata only — never secret or hash."""
+    _admin_op(request, principal, "admin_read", _norm(tenant_id))
     return _apikeys.list_api_keys(tracker.session_factory, tenant_id)
 
-@app.get("/api-keys/audit-events", dependencies=[Depends(require_admin)])
-def list_api_key_audit_events(tenant_id: str | None = None,
+@app.get("/api-keys/audit-events")
+def list_api_key_audit_events(request: Request, tenant_id: str | None = None,
                               key_id: str | None = None,
                               event_type: str | None = None,
-                              limit: int = 100):
+                              limit: int = 100,
+                              principal=Depends(require_admin)):
+    _admin_op(request, principal, "admin_read", _norm(tenant_id))
     """Admin only. Append-only key audit trail (v0.8), newest first;
     never contains secrets or hashes."""
     try:
