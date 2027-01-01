@@ -6,7 +6,8 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 
-from app.sdk import TrackedClient, UsageUnknownError, extract_usage
+from app.sdk import (ProviderOutcomeUnknownError, ProviderRejectedError,
+                     TrackedClient, UsageUnknownError, extract_usage)
 from app.service import BudgetExceededError, CostTracker
 from app.store import Alert, make_session_factory
 
@@ -36,12 +37,19 @@ def test_missing_usage_retains_hold_and_settles_later():
     assert Decimal(t.check_budget("p", "u")["checks"][0]["reserved_usd"]) == 0
 
 
-def test_provider_failure_still_releases():
+def test_confirmed_rejection_releases_ambiguous_failure_retains():
     t = tracker()
-    def boom():
+    t.set_budget("project", "p", "10", hard_limit=True)
+    def rejected():
+        raise ProviderRejectedError("bad request")
+    with pytest.raises(ProviderRejectedError):
+        client(t).call(rejected, prompt="hello")
+    assert Decimal(t.check_budget("p", "u")["checks"][0]["reserved_usd"]) == 0
+    def boom():  # generic failure: may have billed -> hold retained (v0.9.1)
         raise RuntimeError("provider down")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ProviderOutcomeUnknownError):
         client(t).call(boom, prompt="hello")
+    assert Decimal(t.check_budget("p", "u")["checks"][0]["reserved_usd"]) > 0
     assert t.spending("project", "p")["requests"] == 0
 
 

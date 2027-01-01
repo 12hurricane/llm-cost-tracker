@@ -2,7 +2,7 @@ import threading
 from decimal import Decimal
 import pytest
 from app.service import BudgetExceededError, CostTracker
-from app.sdk import TrackedClient
+from app.sdk import ProviderRejectedError, TrackedClient
 from app.store import make_session_factory
 
 def tracker(limit="1.00"):
@@ -32,7 +32,7 @@ def test_concurrent_reservations_never_exceed_hard_limit():
     [x.start() for x in threads]; [x.join() for x in threads]
     assert len(ok)==2  # 2x0.40 fits, third would exceed
 
-def test_sdk_releases_on_provider_failure():
+def test_sdk_releases_on_confirmed_provider_rejection():
     t=tracker("10"); c=TrackedClient(t,"groq","llama-3.3-70b-versatile",project_id="p",user_id="u")
-    with pytest.raises(RuntimeError): c.call(lambda: (_ for _ in ()).throw(RuntimeError("down")),prompt="hi")
+    with pytest.raises(ProviderRejectedError): c.call(lambda: (_ for _ in ()).throw(ProviderRejectedError("invalid request")),prompt="hi")
     assert Decimal(t.check_budget("p","u")["checks"][0]["reserved_usd"])==0

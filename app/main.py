@@ -40,7 +40,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.9.0", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.9.1", lifespan=_lifespan)
 tracker = CostTracker()
 
 

@@ -95,12 +95,12 @@ The wrapper never sees or stores your provider API key.
   estimates are labelled, actual usage is the source of truth.
 - Pricing is manual config (no automatic provider price sync yet).
 - Alerts are recorded in the DB/API response; no email/Slack delivery yet.
-- API-key auth (user/admin, admin-only pricing/budgets/recovery) when
-  `LLM_COST_TRACKER_API_KEY` / `LLM_COST_TRACKER_ADMIN_API_KEY` are set;
-  no per-project ownership or multi-tenancy billing yet.
+- Tenant-aware API-key auth with per-principal project/user scope and
+  composite tenant foreign keys; admins are explicit global root
+  credentials (no tenant-scoped admin yet).
 
 ## Budget reservations (FR-13) + SRS
-Full spec: [docs/SRS.md](docs/SRS.md). SDK flow is estimate → **atomic reserve** (spent + active reservations + estimate ≤ hard limit; lock + PostgreSQL row-lock) → provider call → **settle** with actual usage, or **release** on provider failure. Concurrent reservations cannot exceed a hard limit (tested).
+Full spec: [docs/SRS.md](docs/SRS.md). SDK flow is estimate → **atomic reserve** (spent + active reservations + estimate ≤ hard limit; lock + PostgreSQL row-lock) → provider call → **settle** with actual usage. The hold is **released only on a confirmed provider rejection** (see v0.9.1); ambiguous failures retain it for reconciliation. Concurrent reservations cannot exceed a hard limit (tested).
 
 Accounting-correctness fixes from technical review:
 
@@ -123,7 +123,7 @@ Accounting-correctness fixes from technical review:
 - **Missing usage ≠ free**: if the provider succeeds but usage cannot be
   read, the SDK raises `UsageUnknownError` and retains the reservation as
   `reconciliation_required` (still counts against budgets, not releasable)
-  until settled with real usage. Provider failure still releases.
+  until settled with real usage. (Provider-failure handling was tightened in v0.9.1: only confirmed rejections release.)
 - **Negative/non-finite money rejected** at the service layer: pricing
   rates, budget limits (positive, daily|monthly), reservation/estimate
   amounts and token counts.
@@ -709,3 +709,26 @@ never silently modified. Metadata/audit `key_id` values likewise must
 be exactly the generated 16-lowercase-hex format (no whitespace
 trimming/normalisation — a padded value is not accepted); a historical
 or corrupted row with any other key_id is returned as `[withheld]`.
+
+## v0.9.1 — ambiguous provider failures keep the hold
+
+- **Accounting fix**: the SDK previously released the budget reservation
+  on *any* provider exception, assuming failure meant not billed. A
+  timeout/reset/lost response after the provider accepted the request
+  could therefore erase real spend from accounting.
+- Now the hold is released **only on a confirmed rejection**:
+  `ProviderRejectedError`, an exception with `provider_rejected=True` /
+  `not_billed=True`, or an HTTP `status_code`/`status` of
+  400/401/403/404/422/429 (rejected before processing).
+- Every other failure (timeouts, connection resets, 408/409, 5xx,
+  generic errors, interrupts) marks the reservation
+  `reconciliation_required` — it still counts against budgets and is
+  not releasable — and raises `ProviderOutcomeUnknownError` carrying
+  `reservation_id` and the original exception. Reconcile by settling
+  with real usage, or by `release_confirmed_not_billed` with explicit
+  confirmation + reason after verifying with the provider.
+- Settlement-recording failures after a successful provider response
+  likewise retain the hold (`UsageUnknownError` with `.usage` attached).
+- Migration note: callers that relied on generic exceptions freeing the
+  hold must now signal confirmed rejections explicitly; unmarked
+  failures are treated as possibly billed, by design.

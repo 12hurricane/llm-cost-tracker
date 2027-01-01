@@ -13,6 +13,53 @@ No API key is handled or stored by this wrapper.
 from .service import CostTracker
 
 
+class ProviderRejectedError(RuntimeError):
+    """Raise/wrap ONLY when the provider definitively rejected the request
+    before processing (so it cannot have billed): e.g. validation/auth
+    errors confirmed by the provider SDK. This is the one provider-failure
+    signal that releases the budget reservation."""
+
+
+class ProviderOutcomeUnknownError(RuntimeError):
+    """The provider call raised and we cannot prove it was not processed
+    or billed (timeout, connection reset, lost response, 5xx, generic
+    error). The reservation is retained as reconciliation_required and
+    still counts against budgets; settle it with real usage, or release
+    it via reconcile_reservation(..., "release_confirmed_not_billed",
+    confirm_not_billed=True, reason=...) after verifying with the
+    provider. The original exception is .original / __cause__."""
+    def __init__(self, message, reservation_id, original=None):
+        super().__init__(message)
+        self.reservation_id = reservation_id
+        self.original = original
+
+
+# HTTP statuses that mean the provider rejected the request before
+# processing it (not billed). 408/409 and every 5xx are ambiguous: the
+# request may have been processed before the failure was observed.
+_CONFIRMED_REJECTION_STATUSES = frozenset({400, 401, 403, 404, 422, 429})
+
+
+def is_confirmed_rejection(exc) -> bool:
+    """True only when `exc` proves the provider did not process/bill.
+
+    Explicit signals, in order: ProviderRejectedError; a truthy
+    `provider_rejected`/`not_billed` attribute set by the caller's
+    provider integration; an HTTP status_code/status in the confirmed
+    rejection set. Everything else (timeouts, resets, 5xx, generic
+    exceptions) is ambiguous and must retain the hold."""
+    if isinstance(exc, ProviderRejectedError):
+        return True
+    if getattr(exc, "provider_rejected", None) is True \
+            or getattr(exc, "not_billed", None) is True:
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    return isinstance(status, int) and not isinstance(status, bool) \
+        and status in _CONFIRMED_REJECTION_STATUSES
+
+
 class UsageUnknownError(RuntimeError):
     """Provider succeeded (may have billed) but usage could not be read.
     The reservation is retained as reconciliation_required; settle it via
@@ -71,9 +118,29 @@ class TrackedClient:
             pricing_version=estimate["pricing_version"])
         try:
             response = provider_call()
-        except Exception:
-            self.tracker.release_reservation(reservation["id"])  # provider failed: hold freed
-            raise
+        except BaseException as e:
+            if isinstance(e, Exception) and is_confirmed_rejection(e):
+                # Proven not processed/billed: freeing the hold is safe.
+                self.tracker.release_reservation(reservation["id"])
+                raise
+            # Ambiguous: the provider may have accepted, processed and
+            # billed before a timeout/reset/lost response. Retain the
+            # hold as reconciliation_required; never release it as free.
+            try:
+                self.tracker.mark_reconciliation_required(
+                    reservation["id"],
+                    f"provider outcome unknown: {type(e).__name__}: {e}")
+            except Exception:
+                # Hold stays `reserved` (stale recovery will flag it);
+                # still never released. Surface the ambiguity below.
+                pass
+            if not isinstance(e, Exception):
+                raise  # KeyboardInterrupt/SystemExit: hold retained
+            raise ProviderOutcomeUnknownError(
+                f"Provider call failed ambiguously ({type(e).__name__}: {e}); "
+                f"it may have been processed/billed, so reservation "
+                f"{reservation['id']} is retained for reconciliation.",
+                reservation["id"], original=e) from e
         try:
             usage = extract_usage(response)
         except Exception as e:
@@ -83,8 +150,23 @@ class TrackedClient:
                 f"Provider request succeeded but usage is unknown; reservation "
                 f"{reservation['id']} retained for reconciliation.",
                 reservation["id"], response=response) from e
-        self.last_log = self.tracker.settle_reservation(
-            reservation["id"], self.provider, self.model,
-            estimated_input_tokens=estimate["estimated_input_tokens"],
-            estimated_cost=estimate["estimated_cost_usd"], **usage)
+        try:
+            self.last_log = self.tracker.settle_reservation(
+                reservation["id"], self.provider, self.model,
+                estimated_input_tokens=estimate["estimated_input_tokens"],
+                estimated_cost=estimate["estimated_cost_usd"], **usage)
+        except Exception as e:
+            # Provider billed and usage is known, but recording it failed:
+            # retain the hold so the spend cannot vanish from accounting.
+            try:
+                self.tracker.mark_reconciliation_required(
+                    reservation["id"], f"settlement failed: {e}")
+            except Exception:
+                pass
+            err = UsageUnknownError(
+                f"Provider usage {usage} could not be recorded ({e}); "
+                f"reservation {reservation['id']} retained for reconciliation.",
+                reservation["id"], response=response)
+            err.usage = usage
+            raise err from e
         return response
