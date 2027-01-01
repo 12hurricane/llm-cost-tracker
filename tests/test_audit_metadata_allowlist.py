@@ -68,8 +68,9 @@ def test_valid_metadata_for_every_event_type():
 def test_pre_allowlist_stored_secret_never_returned():
     sessions, k = _setup()
     with sessions() as s:  # simulate a row written before the fix
-        s.add(ApiKeyAuditEvent(
-            event_type="auth_failed", key_id=k["key_id"],
+        s.add(ApiKeyAuditEvent(sequence=999, prev_hash='a'*64,
+            event_hash='b'*64,
+                        event_type="auth_failed", key_id=k["key_id"],
             tenant_id="acme", principal_id="alice", role="user",
             actor_id="unauthenticated",
             detail=json.dumps({"reason": k["api_key"]})))
