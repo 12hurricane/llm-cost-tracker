@@ -15,7 +15,8 @@ from sqlalchemy.exc import OperationalError
 import time
 
 from .auth import Principal, valid_identity
-from .store import ApiKey, ApiKeyAuditEvent
+from .store import (AUDIT_GENESIS_HASH, ApiKey, ApiKeyAuditEvent,
+                    AuditChainHead, audit_event_hash)
 
 PREFIX = "lct_"
 
@@ -204,12 +205,39 @@ def _audit(s, event_type, row, actor_id, detail=None):
         v = value.strip() if isinstance(value, str) else ""
         return v if valid_identity(v, allow_wildcard=allow_wildcard) \
             else "[withheld]"
-    s.add(ApiKeyAuditEvent(
+    # v0.9.5 hash chain: lock the singleton head row BEFORE assigning
+    # the sequence, in the caller's transaction — concurrent appends
+    # serialise on PostgreSQL (row lock) / SQLite (write lock +
+    # bounded retry), so the chain can never fork or reuse a
+    # sequence, and a rollback (e.g. audit insert failure) rolls the
+    # head advance back with the recorded operation.
+    head = s.scalar(select(AuditChainHead).where(AuditChainHead.id == 1)
+                    .with_for_update()
+                    .execution_options(populate_existing=True))
+    if head is None:
+        if s.scalar(select(ApiKeyAuditEvent.id).limit(1)) is not None:
+            raise RuntimeError(
+                "audit chain head missing but events exist; "
+                "refusing to append (possible tampering)")
+        head = AuditChainHead(id=1, last_sequence=0,
+                              last_hash=AUDIT_GENESIS_HASH)
+        s.add(head); s.flush()
+    fields = dict(
         event_type=event_type,
         key_id=_safe_key_id(row.key_id),
         tenant_id=stored(row.tenant_id, allow_wildcard=True),
         principal_id=stored(row.principal_id), role=row.role,
-        actor_id=actor or "admin", detail=json.dumps(detail)))
+        actor_id=actor or "admin", detail=json.dumps(detail),
+        created_at=_now())
+    sequence, prev_hash = head.last_sequence + 1, head.last_hash
+    digest = audit_event_hash(
+        sequence, prev_hash, fields["event_type"], fields["key_id"],
+        fields["tenant_id"], fields["principal_id"], fields["role"],
+        fields["actor_id"], detail, fields["created_at"])
+    s.add(ApiKeyAuditEvent(sequence=sequence, prev_hash=prev_hash,
+                           event_hash=digest, **fields))
+    head.last_sequence, head.last_hash = sequence, digest
+    s.flush()  # surface insert failures inside the caller's txn/savepoint
 
 
 def _safe_meta_identity(value, allow_wildcard=False):
@@ -252,8 +280,8 @@ def _new_row(tenant_id, principal_id, role, projects, expires_at, created_by):
                  created_by=created_by or "admin")
     return row, f"{PREFIX}{key_id}.{secret}"
 
-def create_api_key(sessions, tenant_id, principal_id, role="user",
-                   projects=(), expires_at=None, created_by="admin"):
+def _create_api_key_once(sessions, tenant_id, principal_id, role="user",
+                         projects=(), expires_at=None, created_by="admin"):
     tenant_id, principal_id, projects, expires_at = _validate(
         tenant_id, principal_id, role, projects, expires_at)
     row, plaintext = _new_row(tenant_id, principal_id, role, projects,
@@ -458,6 +486,59 @@ def emergency_revoke_admin_keys(sessions, actor_id="admin"):
     return _retry_locked(
         lambda: _emergency_revoke_admins_once(sessions, actor_id))
 
+def create_api_key(sessions, tenant_id, principal_id, role="user",
+                   projects=(), expires_at=None, created_by="admin"):
+    # Bounded retry on SQLite writer-lock contention (chain head):
+    # a fresh row/secret is generated per attempt, and a failed
+    # attempt committed nothing, so retry cannot duplicate a key.
+    return _retry_locked(lambda: _create_api_key_once(
+        sessions, tenant_id, principal_id, role, projects,
+        expires_at, created_by))
+
+
+def verify_audit_chain(sessions):
+    """Recompute the whole chain and compare against the head pin.
+
+    Detects modified, deleted, reordered and inserted events and
+    truncation (head mismatch). LIMIT: an operator who rewrites
+    every event AND the head can forge a self-consistent chain —
+    anchor `head_hash` outside the DB to detect that (README)."""
+    with sessions() as s:
+        rows = s.scalars(select(ApiKeyAuditEvent)
+                         .order_by(ApiKeyAuditEvent.sequence)).all()
+        head = s.get(AuditChainHead, 1)
+        prev, expect = AUDIT_GENESIS_HASH, 1
+        error = None
+        for e in rows:
+            if e.sequence != expect:
+                error = (f"sequence gap/reorder at {e.sequence}, "
+                         f"expected {expect}")
+                break
+            if e.prev_hash != prev:
+                error = f"prev_hash mismatch at sequence {e.sequence}"
+                break
+            digest = audit_event_hash(
+                e.sequence, e.prev_hash, e.event_type, e.key_id,
+                e.tenant_id, e.principal_id, e.role, e.actor_id,
+                e.detail, e.created_at)
+            if digest != e.event_hash:
+                error = f"event_hash mismatch at sequence {e.sequence}"
+                break
+            prev, expect = digest, expect + 1
+        tip_seq = expect - 1
+        if error is None:
+            if head is None:
+                if rows:
+                    error = "audit chain head missing but events exist"
+            elif head.last_sequence != tip_seq or head.last_hash != prev:
+                error = ("audit chain head mismatch: head pins "
+                         f"sequence {head.last_sequence}, events tip "
+                         f"at {tip_seq} (possible truncation)")
+        return {"valid": error is None, "events": len(rows),
+                "last_sequence": tip_seq, "head_hash": prev,
+                "error": error}
+
+
 def list_audit_events(sessions, tenant_id=None, key_id=None,
                       event_type=None, limit=100):
     """Newest first, metadata only (detail never holds secrets)."""
@@ -487,7 +568,9 @@ def list_audit_events(sessions, tenant_id=None, key_id=None,
             v = value.strip() if isinstance(value, str) else ""
             return v if valid_identity(v, allow_wildcard=allow_wildcard) \
                 else "[withheld]"
-        return [{"id": e.id, "event_type": e.event_type,
+        return [{"id": e.id, "sequence": e.sequence,
+                 "prev_hash": e.prev_hash, "event_hash": e.event_hash,
+                 "event_type": e.event_type,
                  "key_id": _safe_key_id(e.key_id),
                  "tenant_id": safe_identity(e.tenant_id, allow_wildcard=True),
                  "principal_id": safe_identity(e.principal_id),
