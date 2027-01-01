@@ -910,9 +910,16 @@ superuser, enforced to the same endpoint/database as
 `TEST_DATABASE_URL`) only to create a fixed owner role, a member
 login and a second `*_test` database, shows the member can
 `SET ROLE` to the owner and create objects, then asserts the guard
-rejects that login before any DROP and cleans up. With
-`POSTGRES_TESTS_REQUIRED=1` a missing bootstrap URL fails loudly
-instead of skipping.
+rejects that login before any DROP and cleans up. The fixed
+role/database names it creates (`lct_owner_role_test`,
+`lct_owner_member_test`, `llm_cost_tracker_owner_test`) are reserved
+for this test and dropped unconditionally — another reason the
+bootstrap URL must only ever point at a disposable instance.
+Cleanup is best-effort per statement (a failed database drop does
+not strand the roles), the bootstrap engine is always disposed, and
+cleanup failures are reported without masking a primary test
+failure. With `POSTGRES_TESTS_REQUIRED=1` a missing bootstrap URL
+fails loudly instead of skipping.
 
 The `pg` fixture disposes every engine pool it creates (idle pools
 of earlier trackers on each new tracker, and all of them at

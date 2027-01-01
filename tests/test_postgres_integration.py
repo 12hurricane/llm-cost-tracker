@@ -1433,7 +1433,11 @@ def test_pg_live_owner_role_membership_rejected():
     provisioning uses PG_TEST_BOOTSTRAP_URL (CI: the disposable
     service container's bootstrap superuser, same endpoint and
     database as TEST_DATABASE_URL — enforced below). It is used
-    only to create/drop the fixed *_test roles/database here.
+    only to create/drop the fixed *_test roles/database here. Those
+    fixed names (lct_owner_role_test, lct_owner_member_test,
+    llm_cost_tracker_owner_test) are reserved for this test: setup
+    drops them unconditionally, so only ever point the bootstrap URL
+    at a disposable instance.
     """
     from urllib.parse import quote, urlparse, urlunparse
 
@@ -1478,6 +1482,7 @@ def test_pg_live_owner_role_membership_rejected():
 
     boot = create_engine(with_target(bootstrap),
                          isolation_level="AUTOCOMMIT")
+    body_error = None
     try:
         with boot.connect() as c:
             for stmt in (
@@ -1536,11 +1541,38 @@ def test_pg_live_owner_role_membership_rejected():
                     "public.owner_membership_probe")).scalar() == 1
         finally:
             probe.dispose()
+    except BaseException as exc:
+        body_error = exc
+        raise
     finally:
-        with boot.connect() as c:
-            for stmt in (
-                    f'DROP DATABASE IF EXISTS "{member_db}" WITH (FORCE)',
-                    f'DROP ROLE IF EXISTS "{member}"',
-                    f'DROP ROLE IF EXISTS "{owner}"'):
-                c.execute(text(stmt))
-        boot.dispose()
+        # Best-effort cleanup: every DROP is attempted even if an
+        # earlier one fails (e.g. the database drop failing must not
+        # strand the roles), and the bootstrap engine is disposed
+        # even if connecting for cleanup fails. Cleanup failures are
+        # surfaced, but never mask the primary test failure.
+        cleanup_errors = []
+        try:
+            try:
+                with boot.connect() as c:
+                    for stmt in (
+                            f'DROP DATABASE IF EXISTS "{member_db}" '
+                            'WITH (FORCE)',
+                            f'DROP ROLE IF EXISTS "{member}"',
+                            f'DROP ROLE IF EXISTS "{owner}"'):
+                        try:
+                            c.execute(text(stmt))
+                        except Exception as exc:
+                            cleanup_errors.append(f"{stmt}: {exc!r}")
+            except Exception as exc:
+                cleanup_errors.append(f"cleanup connection: {exc!r}")
+        finally:
+            try:
+                boot.dispose()
+            except Exception as exc:
+                cleanup_errors.append(f"bootstrap dispose: {exc!r}")
+        if cleanup_errors:
+            detail = ("owner-membership test cleanup failed: "
+                      + "; ".join(cleanup_errors))
+            if body_error is None:
+                raise AssertionError(detail)
+            body_error.add_note(detail)
