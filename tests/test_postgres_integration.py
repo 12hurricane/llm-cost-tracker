@@ -1326,3 +1326,61 @@ def test_pg_admin_key_expiry_cap_and_emergency_revoke(pg):
     fresh = apikeys.create_api_key(sessions, "*", "recovered", "admin")
     assert fresh["expires_at"] is not None
     assert apikeys.emergency_revoke_admin_keys(sessions)["revoked_admin_keys"] == 1
+
+
+def test_pg_audit_hash_chain_concurrent_and_tamper(pg):
+    """v0.9.5 on PostgreSQL: concurrent key creation from independent
+    engines serialises on the chain head row (no fork, no reused
+    sequence), verification passes, direct-SQL tampering and
+    truncation are detected, and a pre-chain predecessor table is
+    backfilled by migration then continues the chain."""
+    from app import apikeys
+    # Predecessor: drop chain tables, recreate pre-v0.9.5 audit shape.
+    engine = create_engine(URL)
+    with engine.begin() as c:
+        c.execute(text("DROP TABLE api_key_audit_chain_head"))
+        c.execute(text("DROP TABLE api_key_audit_events"))
+        c.execute(text(
+            "CREATE TABLE api_key_audit_events ("
+            "id SERIAL PRIMARY KEY, event_type VARCHAR(30), "
+            "key_id VARCHAR(32), tenant_id VARCHAR(100), "
+            "principal_id VARCHAR(100), role VARCHAR(10), "
+            "actor_id VARCHAR(100), detail TEXT, "
+            "created_at TIMESTAMPTZ)"))
+        c.execute(text(
+            "INSERT INTO api_key_audit_events (event_type,key_id,"
+            "tenant_id,principal_id,role,actor_id,detail,created_at) "
+            "VALUES ('created','abc123','acme','alice','user','ops',"
+            "'{}','2027-01-01T00:00:00Z')"))
+    engine.dispose()
+    sessions = make_session_factory(URL)  # migration backfills chain
+    out = apikeys.verify_audit_chain(sessions)
+    assert out["valid"] and out["events"] == 1
+
+    factories = [make_session_factory(URL) for _ in range(8)]
+    results, errors = run_concurrent([
+        (lambda f=f, i=i: apikeys.create_api_key(
+            f, "acme", f"user{i}", "user", ["p1"], created_by="ops"))
+        for i, f in enumerate(factories)])
+    assert not [e for e in errors if e], errors
+    for f in factories:  # return pooled connections before continuing
+        f.kw["bind"].dispose()
+    out = apikeys.verify_audit_chain(sessions)
+    assert out["valid"] and out["events"] == 9
+    seqs = sorted(e["sequence"]
+                  for e in apikeys.list_audit_events(sessions, limit=500))
+    assert seqs == list(range(1, 10))  # no fork / reuse under concurrency
+
+    with sessions() as s:  # privileged-operator tamper
+        s.execute(text("UPDATE api_key_audit_events "
+                       "SET actor_id='mallory' WHERE sequence=5"))
+        s.commit()
+    assert apikeys.verify_audit_chain(sessions)["valid"] is False
+    with sessions() as s:  # restore, then truncate the tip
+        s.execute(text("UPDATE api_key_audit_events "
+                       "SET actor_id='ops' WHERE sequence=5"))
+        s.execute(text("DELETE FROM api_key_audit_events "
+                       "WHERE sequence=9"))
+        s.commit()
+    out = apikeys.verify_audit_chain(sessions)
+    assert out["valid"] is False and "head" in out["error"]
