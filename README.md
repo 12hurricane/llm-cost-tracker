@@ -706,5 +706,6 @@ withholding applies to API-key metadata responses (list/create/revoke/
 rotate): unsafe historical tenant/principal/project/created_by values
 are returned as `[withheld]`, valid values unchanged, stored rows
 never silently modified. Metadata/audit `key_id` values likewise must
-be exactly the generated 16-lowercase-hex format; a historical or
-corrupted row with any other key_id is returned as `[withheld]`.
+be exactly the generated 16-lowercase-hex format (no whitespace
+trimming/normalisation — a padded value is not accepted); a historical
+or corrupted row with any other key_id is returned as `[withheld]`.

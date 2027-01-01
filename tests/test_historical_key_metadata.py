@@ -80,7 +80,10 @@ def test_nonconforming_historical_key_id_withheld():
     # arbitrary word) must not be echoed by metadata or audit reads.
     sessions = make_session_factory("sqlite:///:memory:")
     for fake in (TOKEN[:32], "0123456789ABCDEF", "abc123",
-                 "secretvalue", "0123456789abcdef0"):
+                 "secretvalue", "0123456789abcdef0",
+                 # Whitespace-padded exact ids are NOT normalised
+                 # into acceptance: withheld like any nonconforming id.
+                 " 0123456789abcdef ", "\t0123456789abcdef\n"):
         k = apikeys.create_api_key(sessions, tenant_id="acme",
                                    principal_id="alice", role="user",
                                    projects=["production"],

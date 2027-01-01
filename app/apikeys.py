@@ -95,11 +95,14 @@ _AUDIT_EVENT_TYPES = ("created", "revoked", "rotated",
 # lowercase hex chars). Arbitrary strings such as "secretvalue" or a
 # 32-char URL-safe token are not proven public ids: a historical or
 # corrupted row carrying one is withheld, never echoed.
-_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_KEY_ID_RE = re.compile(r"[0-9a-f]{16}")  # always fullmatch()
 
 def _safe_key_id(value):
-    v = value.strip() if isinstance(value, str) else ""
-    return v if _KEY_ID_RE.match(v) else "[withheld]"
+    # No stripping/normalisation: only the exact generated
+    # representation is accepted, so a whitespace-padded historical
+    # value (" 0123456789abcdef ") is withheld, not echoed cleaned.
+    return value if isinstance(value, str) \
+        and _KEY_ID_RE.fullmatch(value) else "[withheld]"
 _AUTH_FAIL_REASONS = ("wrong_secret", "revoked", "expired",
                       "invalid_role", "invalid_scope")
 _DETAIL_SCHEMA = {
@@ -126,7 +129,7 @@ def _validate_detail(event_type, detail):
                 f"not allowed for {event_type} events")
         if not isinstance(v, str):
             raise ValueError(f"audit detail {k!r} must be a string")
-        if schema[k] == "key_id" and not _KEY_ID_RE.match(v):
+        if schema[k] == "key_id" and not _KEY_ID_RE.fullmatch(v):
             raise ValueError(
                 f"audit detail {k!r} must be a public key_id")
         if schema[k] == "reason" and v not in _AUTH_FAIL_REASONS:
@@ -283,11 +286,11 @@ def _rotate_once(sessions, key_id, created_by="admin"):
         # pre-existing nonconforming id is omitted rather than
         # recorded (the rotated event on the old row keeps the chain).
         _audit(s, "created", row, created_by,
-               {"rotated_from": key_id} if _KEY_ID_RE.match(key_id) else {})
+               {"rotated_from": key_id} if _KEY_ID_RE.fullmatch(key_id) else {})
         s.commit(); s.refresh(row)
         out = _meta(row)
     out["api_key"] = plaintext
-    out["rotated_from"] = key_id if _KEY_ID_RE.match(key_id) \
+    out["rotated_from"] = key_id if _KEY_ID_RE.fullmatch(key_id) \
         else "[withheld]"
     return out
 
