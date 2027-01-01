@@ -2,6 +2,7 @@
 SQLite by default so the demo/tests run with zero setup.
 """
 import os
+import re
 import threading
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -132,6 +133,100 @@ _ADDED_COLUMNS = {
 }
 
 
+# --- SQLite table rebuild preserving the original definition ---------
+# Rebuilding from PRAGMA table_info alone silently loses foreign keys,
+# CHECK/UNIQUE constraints and column collations; recreating only plain
+# indexes loses triggers. So rebuilds start from the original
+# CREATE TABLE sql, transform it, and recreate indexes + triggers.
+
+def _sqlite_split_top_level(body):
+    """Split a CREATE TABLE body on top-level commas (quote/paren aware)."""
+    parts, depth, quote, start = [], 0, None, 0
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if quote:
+            if ch == quote:
+                if body[i + 1:i + 2] == quote:  # escaped '' or ""
+                    i += 1
+                else:
+                    quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(body[start:i]); start = i + 1
+        i += 1
+    parts.append(body[start:])
+    return parts
+
+
+def _sqlite_transform_table_sql(sql, table, transform_segment):
+    """Rename table to <table>_new, applying transform_segment to each
+    top-level definition; a segment returning None is dropped.
+    Everything else (FKs, CHECKs, PK, WITHOUT ROWID/STRICT) is kept
+    verbatim from the original definition."""
+    m = re.match(r"(?is)\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+                 r"(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[\w]+)"
+                 r"(?:\s*\.\s*(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[\w]+))?\s*\(",
+                 sql)
+    if not m:
+        raise RuntimeError(f"cannot parse CREATE TABLE for {table}")
+    open_paren = m.end() - 1
+    depth, quote, i = 0, None, open_paren
+    while i < len(sql):
+        ch = sql[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    body, suffix = sql[open_paren + 1:i], sql[i + 1:]
+    segments = [transform_segment(seg)
+                for seg in _sqlite_split_top_level(body)]
+    segments = [seg for seg in segments if seg is not None]
+    return (f'CREATE TABLE "{table}_new" ('
+            + ", ".join(seg.strip() for seg in segments) + ")" + suffix)
+
+
+def _sqlite_rebuild_table(conn, table, new_sql, drop_indexes=()):
+    """Swap in new_sql (for <table>_new), preserving rows, plain
+    indexes and triggers. Constraint-backed auto-indexes travel with
+    the table definition itself."""
+    keep = conn.execute(text(
+        "SELECT type, name, sql FROM sqlite_master "
+        "WHERE tbl_name=:t AND type IN ('index','trigger') "
+        "AND sql IS NOT NULL"), {"t": table}).fetchall()
+    # Generated columns (hidden 2/3) cannot be inserted into.
+    cols = [r[1] for r in conn.execute(
+        text(f"PRAGMA table_xinfo({table})")).fetchall() if r[6] == 0]
+    col_list = ", ".join(f'"{c}"' for c in cols)
+    conn.execute(text("PRAGMA defer_foreign_keys=ON"))
+    conn.execute(text(new_sql))
+    conn.execute(text(f"INSERT INTO {table}_new ({col_list}) "
+                      f"SELECT {col_list} FROM {table}"))
+    conn.execute(text(f"DROP TABLE {table}"))
+    conn.execute(text(f"ALTER TABLE {table}_new RENAME TO {table}"))
+    for _type, name, sql in keep:
+        if name not in drop_indexes:
+            conn.execute(text(sql))
+
+
+def _segment_column(seg):
+    m = re.match(r'\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|(\w+))', seg)
+    return next((g for g in m.groups() if g), "").lower() if m else ""
+
+
 def _drop_legacy_global_idempotency(engine, conn, insp):
     """Remove the pre-v0.2 GLOBAL unique on idempotency_key alone.
 
@@ -158,37 +253,27 @@ def _drop_legacy_global_idempotency(engine, conn, insp):
             for name in legacy:
                 conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
             return
-        # SQLite cannot drop a constraint: rebuild the table without it,
-        # preserving columns/defaults/data and every other index; the
-        # caller re-adds reservation + scoped-idempotency unique indexes.
-        info = conn.execute(text("PRAGMA table_info(usage_logs)")).fetchall()
-        pk_cols = [r[1] for r in info if r[5]]
-        defs = []
-        for _cid, name, ctype, notnull, default, pk in info:
-            d = f'"{name}" {ctype or "TEXT"}'
-            if pk and len(pk_cols) == 1:
-                d += " PRIMARY KEY"
-            if notnull:
-                d += " NOT NULL"
-            if default is not None:
-                d += f" DEFAULT {default}"
-            defs.append(d)
-        if len(pk_cols) > 1:
-            defs.append("PRIMARY KEY (" + ", ".join(f'"{c}"' for c in pk_cols) + ")")
-        keep_indexes = [sql for name, sql in conn.execute(text(
-            "SELECT name, sql FROM sqlite_master WHERE type='index' "
-            "AND tbl_name='usage_logs' AND sql IS NOT NULL")).fetchall()
-            if name not in legacy]
-        col_list = ", ".join(f'"{r[1]}"' for r in info)
-        conn.execute(text(
-            f"CREATE TABLE usage_logs_new ({', '.join(defs)})"))
-        conn.execute(text(
-            f"INSERT INTO usage_logs_new ({col_list}) "
-            f"SELECT {col_list} FROM usage_logs"))
-        conn.execute(text("DROP TABLE usage_logs"))
-        conn.execute(text("ALTER TABLE usage_logs_new RENAME TO usage_logs"))
-        for sql in keep_indexes:
-            conn.execute(text(sql))
+        # SQLite cannot drop a constraint: rebuild from the original
+        # definition without the global unique, preserving FKs,
+        # CHECKs, other constraints, indexes and triggers; the caller
+        # re-adds reservation + scoped-idempotency unique indexes.
+        def strip_global_unique(seg):
+            stripped = seg.strip()
+            if re.match(r"(?is)(CONSTRAINT\s+\S+\s+)?UNIQUE\s*\(\s*"
+                        r'"?idempotency_key"?\s*\)\s*$', stripped):
+                return None  # table-level UNIQUE(idempotency_key)
+            if _segment_column(seg) == "idempotency_key":
+                seg = re.sub(r"(?i)\bUNIQUE\b(\s+ON\s+CONFLICT\s+\w+)?",
+                             "", seg, count=1)
+            return seg
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='usage_logs'")).fetchone()
+        _sqlite_rebuild_table(
+            conn, "usage_logs",
+            _sqlite_transform_table_sql(row[0], "usage_logs",
+                                        strip_global_unique),
+            drop_indexes=set(legacy))
     else:  # PostgreSQL etc.: drop the constraint / index by name
         constraints = insp.get_unique_constraints("usage_logs")
         constraint_names = {c["name"] for c in constraints}
@@ -216,7 +301,8 @@ def _drop_plain_index(engine, conn, table, name):
     else:
         row = conn.execute(text(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
-            "WHERE conname=:n"), {"n": name}).fetchone()
+            "WHERE conname=:n "
+            "AND connamespace = current_schema()::regnamespace"), {"n": name}).fetchone()
         if row:
             if "tenant_id" not in row[0]:
                 conn.execute(text(
@@ -303,41 +389,27 @@ def _dedupe_budgets(conn):
 
 def _sqlite_enforce_tenant_not_null(conn, table):
     """SQLite cannot ALTER COLUMN SET NOT NULL: rebuild if nullable,
-    preserving columns/defaults/data and plain indexes. Runs last in
-    migration so plain unique indexes (the migrated-DB enforcement)
-    are recreated by the rebuild; constraint-backed uniques on a
-    pre-tenant table do not include tenant_id anyway."""
+    starting from the original CREATE TABLE so foreign keys, CHECK /
+    UNIQUE constraints, indexes and triggers all survive. Runs last
+    in migration so plain unique indexes (the migrated-DB
+    enforcement) are recreated by the rebuild."""
     info = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
     tenant = [r for r in info if r[1] == "tenant_id"]
     if not tenant or tenant[0][3]:  # absent or already NOT NULL
         return
-    pk_cols = [r[1] for r in info if r[5]]
-    defs = []
-    for _cid, name, ctype, notnull, default, pk in info:
-        d = f'"{name}" {ctype or "TEXT"}'
-        if pk and len(pk_cols) == 1:
-            d += " PRIMARY KEY"
-        if notnull or name == "tenant_id":
-            d += " NOT NULL"
-        if default is not None:
-            d += f" DEFAULT {default}"
-        elif name == "tenant_id":
-            d += " DEFAULT 'default'"
-        defs.append(d)
-    if len(pk_cols) > 1:
-        defs.append("PRIMARY KEY (" + ", ".join(f'"{c}"' for c in pk_cols) + ")")
-    keep_indexes = [sql for _name, sql in conn.execute(text(
-        "SELECT name, sql FROM sqlite_master WHERE type='index' "
-        f"AND tbl_name='{table}' AND sql IS NOT NULL")).fetchall()]
-    col_list = ", ".join(f'"{r[1]}"' for r in info)
-    conn.execute(text(f"CREATE TABLE {table}_new ({', '.join(defs)})"))
-    conn.execute(text(
-        f"INSERT INTO {table}_new ({col_list}) SELECT {col_list} FROM {table}"))
-    conn.execute(text(f"DROP TABLE {table}"))
-    conn.execute(text(f"ALTER TABLE {table}_new RENAME TO {table}"))
-    for sql in keep_indexes:
-        conn.execute(text(sql))
-
+    def make_not_null(seg):
+        if _segment_column(seg) == "tenant_id":
+            if not re.search(r"(?i)\bNOT\s+NULL\b", seg):
+                if not re.search(r"(?i)\bDEFAULT\b", seg):
+                    seg = seg.rstrip() + " DEFAULT 'default'"
+                seg = seg.rstrip() + " NOT NULL"
+        return seg
+    row = conn.execute(text(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=:t"),
+        {"t": table}).fetchone()
+    _sqlite_rebuild_table(
+        conn, table,
+        _sqlite_transform_table_sql(row[0], table, make_not_null))
 
 def _migrate(engine):
     insp = inspect(engine)

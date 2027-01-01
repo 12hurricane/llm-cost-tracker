@@ -495,3 +495,151 @@ def test_pg_v051_migration_not_null_and_budget_dedupe(pg):
                         if cc == cols]
             assert len(covering) == 1, (table, cols, covering)
     engine.dispose()
+
+
+def _schema_url(schema):
+    from urllib.parse import quote
+    sep = "&" if "?" in URL else "?"
+    return URL + sep + "options=" + quote(f"-csearch_path={schema}")
+
+
+def _spawn_first_startup(schema_url, go_file, n, write):
+    """n independent PROCESSES race make_session_factory() on the same
+    uninitialized schema (released together via go_file), then each
+    writes + reads. Threads after migration prove nothing; this is
+    genuine first startup."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = (
+        "import os, sys, time\n"
+        "go, url, idx, write = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+        "while not os.path.exists(go): time.sleep(0.02)\n"
+        "from app.store import make_session_factory\n"
+        "from app.service import CostTracker\n"
+        "t = CostTracker(session_factory=make_session_factory(url))\n"
+        "if write == 'budget':\n"
+        "    t.set_budget('project', f'p{idx}', '5')\n"
+        "    assert t.list_budgets()\n"
+        "print('ok', idx)\n")
+    env = {**os.environ,
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    procs = [subprocess.Popen(
+        [sys.executable, "-c", code, str(go_file), schema_url, str(i), write],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        for i in range(n)]
+    go_file.touch()  # release all at once
+    outs = [p.communicate(timeout=120) for p in procs]
+    assert [p.returncode for p in procs] == [0] * n, outs
+    assert all("ok" in out for out, _ in outs), outs
+
+
+def test_pg_first_startup_multiprocess_fresh_schema(pg, tmp_path):
+    """v0.5.2 Phase 1: concurrent first startup on a genuinely fresh
+    schema — advisory lock must yield exactly one valid schema, and
+    every process can then read/write. Cleanup drops only the
+    generated test schema inside the validated test database."""
+    import uuid
+    validate_test_database_url(URL)
+    schema = f"test_first_{uuid.uuid4().hex[:12]}"
+    engine = create_engine(URL)
+    with engine.begin() as c:
+        c.execute(text(f'CREATE SCHEMA "{schema}"'))
+    engine.dispose()
+    try:
+        _spawn_first_startup(_schema_url(schema), tmp_path / "go", 6,
+                             write="budget")
+        t = CostTracker(session_factory=make_session_factory(
+            _schema_url(schema)))
+        assert sorted(b["scope_id"] for b in t.list_budgets()) == [
+            f"p{i}" for i in range(6)]
+        engine = create_engine(_schema_url(schema))
+        with engine.connect() as c:
+            tables = {r[0] for r in c.execute(text(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema=:s"), {"s": schema})}
+            assert {"usage_logs", "budgets", "budget_reservations",
+                    "alerts", "pricing_versions"} <= tables
+            assert c.execute(text(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_schema=:s AND column_name='tenant_id' "
+                "AND is_nullable='YES'"), {"s": schema}).scalar() == 0
+        engine.dispose()
+    finally:
+        engine = create_engine(URL)
+        with engine.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
+def test_pg_first_startup_multiprocess_predecessor_schema(pg, tmp_path):
+    """Same race, but migrating a legacy predecessor schema (global
+    idempotency unique, no tenant_id): data preserved, one schema."""
+    import uuid
+    validate_test_database_url(URL)
+    schema = f"test_pred_{uuid.uuid4().hex[:12]}"
+    engine = create_engine(URL)
+    with engine.begin() as c:
+        c.execute(text(f'CREATE SCHEMA "{schema}"'))
+        c.execute(text(f'SET search_path TO "{schema}"'))
+        c.execute(text("""
+            CREATE TABLE usage_logs (
+              id SERIAL PRIMARY KEY, provider VARCHAR(50), model VARCHAR(100),
+              project_id VARCHAR(100), user_id VARCHAR(100),
+              input_tokens INTEGER, output_tokens INTEGER,
+              cached_input_tokens INTEGER DEFAULT 0,
+              actual_cost NUMERIC(18,8), estimated_input_tokens INTEGER,
+              estimated_cost NUMERIC(18,8), pricing_version INTEGER,
+              reservation_id INTEGER UNIQUE,
+              idempotency_key VARCHAR(200) UNIQUE,
+              created_at TIMESTAMPTZ DEFAULT now())"""))
+        c.execute(text("""
+            INSERT INTO usage_logs (provider, model, project_id, user_id,
+              input_tokens, output_tokens, actual_cost, pricing_version,
+              idempotency_key)
+            VALUES ('groq','llama-3.3-70b-versatile','p','u',100,10,
+                    0.001,1,'legacy-key')"""))
+    engine.dispose()
+    try:
+        _spawn_first_startup(_schema_url(schema), tmp_path / "go", 4,
+                             write="budget")
+        t = CostTracker(session_factory=make_session_factory(
+            _schema_url(schema)))
+        assert t.spending("project", "p")["requests"] == 1  # preserved
+        t.log_usage("groq", "llama-3.3-70b-versatile", 100, 10,
+                    project_id="other", user_id="u",
+                    idempotency_key="legacy-key")  # scoped now
+        assert len(t.list_budgets()) == 4
+    finally:
+        engine = create_engine(URL)
+        with engine.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
+def test_pg_concurrent_set_budget_same_and_different(pg):
+    """v0.5.2 Phase 2 on PG: concurrent same-budget upserts converge
+    to one row; different budgets all land; unrelated integrity
+    errors propagate instead of being retried as upserts."""
+    trackers = [pg() for _ in range(6)]
+    results, errors = run_concurrent(
+        [lambda t=t, i=i: t.set_budget("project", "same", str(i + 1))
+         for i, t in enumerate(trackers)])
+    assert not [e for e in errors if e], errors
+    same = [b for b in pg().list_budgets() if b["scope_id"] == "same"]
+    assert len(same) == 1
+    trackers = [pg() for _ in range(6)]
+    results, errors = run_concurrent(
+        [lambda t=t, i=i: t.set_budget("project", f"diff{i}", "5")
+         for i, t in enumerate(trackers)])
+    assert not [e for e in errors if e], errors
+    assert len(pg().list_budgets()) == 7
+    # Unrelated unique violation must surface, not be swallowed.
+    engine = create_engine(URL)
+    with engine.begin() as c:
+        c.execute(text("CREATE UNIQUE INDEX ux_budgets_scope_id_only "
+                       "ON budgets (scope_id)"))
+    engine.dispose()
+    from sqlalchemy.exc import IntegrityError
+    with pytest.raises(IntegrityError):
+        pg().set_budget("project", "same", "9", period="daily")

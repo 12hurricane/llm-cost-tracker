@@ -38,6 +38,31 @@ def validate_tokens(*counts):
         raise ValueError("Token counts must be non-negative integers.")
 
 
+_BUDGET_UNIQUE_NAMES = {"uq_budgets_tenant_scope_period",
+                        "uq_budgets_tenant_scope_period_idx"}
+_BUDGET_UNIQUE_COLS = {"budgets.tenant_id", "budgets.scope",
+                       "budgets.scope_id", "budgets.period"}
+
+
+def _is_budget_unique_conflict(exc: IntegrityError) -> bool:
+    """True only for the expected budget uniqueness race
+    (tenant+scope+period). Any other integrity failure — CHECK, FK,
+    a different unique — must propagate, not be retried as an upsert.
+    PostgreSQL: match the constraint name (diag). SQLite: match the
+    exact column set in 'UNIQUE constraint failed: ...'."""
+    orig = getattr(exc, "orig", None)
+    diag = getattr(orig, "diag", None)
+    name = getattr(diag, "constraint_name", None) if diag else None
+    if name:
+        return name in _BUDGET_UNIQUE_NAMES
+    msg = str(orig or exc)
+    if "UNIQUE constraint failed:" in msg:
+        cols = {c.strip() for c in
+                msg.split("UNIQUE constraint failed:", 1)[1].split(",")}
+        return cols == _BUDGET_UNIQUE_COLS
+    return any(n in msg for n in _BUDGET_UNIQUE_NAMES)
+
+
 class CostTracker:
     def __init__(self, session_factory=None, pricing: PricingStore | None = None):
         self._sessions = session_factory or make_session_factory()
@@ -220,9 +245,13 @@ class CostTracker:
                         b.limit_usd = limit_usd; b.hard_limit = hard_limit
                     s.commit()
                     return self._budget_dict(b)
-            except IntegrityError:
+            except IntegrityError as exc:
+                if not _is_budget_unique_conflict(exc):
+                    raise  # unrelated integrity failure: never hide it
+                if _attempt == 1:
+                    raise RuntimeError(
+                        "set_budget conflicted twice; retry") from exc
                 continue  # concurrent insert won; retry as update
-        raise RuntimeError("set_budget conflicted twice; retry")
 
     def list_budgets(self, tenant_id="default"):
         # tenant_id=None: explicit admin/global view.

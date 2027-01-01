@@ -334,3 +334,33 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits unchanged: env-configured principals (no DB
   membership tables, key rotation/revocation), no composite
   tenant foreign keys, MCP trusted local stdio only.
+
+## v0.5.2 — migration and database integrity hardening
+
+- **PostgreSQL first-startup concurrency**: new integration tests race
+  6 independent *processes* calling `make_session_factory()` on a
+  genuinely fresh schema (and 4 on a legacy predecessor schema),
+  released simultaneously. The advisory lock yields exactly one valid
+  schema; every process then reads/writes successfully, predecessor
+  data is preserved, and cleanup drops only the generated test schema
+  inside the validated test database.
+- **Narrow budget `IntegrityError` handling**: `set_budget` retries
+  only the exact budget-uniqueness race
+  (`uq_budgets_tenant_scope_period[_idx]` on PostgreSQL, the exact
+  column set on SQLite), bounded to one retry. CHECK/FK/other-unique
+  failures propagate unchanged instead of being hidden as upserts.
+  Covered on SQLite and PostgreSQL (concurrent same/different budgets,
+  unrelated unique, retry exhaustion).
+- **SQLite migration preservation**: table rebuilds (tenant
+  `NOT NULL`, legacy global-idempotency removal) now start from the
+  original `CREATE TABLE` definition and recreate indexes *and
+  triggers*, so foreign keys, CHECK/UNIQUE constraints and collations
+  survive — previously only columns/defaults/plain indexes did.
+  Regression-tested with FK cascade, CHECK enforcement, indexes and
+  firing triggers on a predecessor database.
+- PostgreSQL constraint lookups during migration are now scoped to
+  `current_schema()`, so same-named constraints in other schemas
+  cannot be mistaken for this schema's.
+- Honest limits unchanged: env-configured principals (no DB
+  membership tables / key rotation), no composite tenant foreign
+  keys, MCP trusted local stdio only.
