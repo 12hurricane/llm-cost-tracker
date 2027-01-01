@@ -38,7 +38,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.6.0", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.6.1", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -158,11 +158,17 @@ def health():
 def ready():
     """Readiness: 200 only if auth config is valid and configured;
     503 on invalid/unconfigured auth. No secrets exposed."""
+    if not configured():
+        # Missing env credentials may be replaced by DB keys; INVALID
+        # env config may not — it fails closed on requests too, so
+        # readiness must not report healthy while DB-key requests 503.
+        if _apikeys.has_active_api_key(tracker.session_factory):
+            return {"status": "ready", "auth_mode": "database"}
+        raise HTTPException(503, "not ready: API auth is not configured "
+                                 "and no active database API key exists")
     try:
         mode = validate_auth_config()
     except AuthConfigError as e:
-        if _apikeys.has_active_api_key(tracker.session_factory):
-            return {"status": "ready", "auth_mode": "database"}
         raise HTTPException(503, f"not ready: invalid auth configuration: {e}")
     return {"status": "ready", "auth_mode": mode}
 
@@ -303,7 +309,9 @@ def reconcile(reservation_id: int, body: ReconcileIn):
 
 
 class ApiKeyIn(BaseModel):
-    tenant_id: str
+    # Admin keys are global: tenant_id must be "*" (the default, so an
+    # admin key can omit it). User keys must name their tenant.
+    tenant_id: str = "*"
     principal_id: str
     role: str = "user"
     projects: list[str] = []

@@ -42,7 +42,19 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
             raise ValueError("user keys cannot have wildcard tenant '*'")
         if "*" in projects:
             raise ValueError("user keys cannot have wildcard project '*'; list explicit projects")
-    elif not projects:
+    else:
+        # Admin keys are GLOBAL by design (there is no tenant-scoped
+        # admin). Reject a named tenant / explicit project list rather
+        # than silently ignoring restrictions the creator may believe
+        # apply: global scope must be stated explicitly.
+        if tenant_id.strip() != "*":
+            raise ValueError(
+                "admin keys are global: tenant_id must be '*' "
+                "(tenant-scoped admin keys are not supported)")
+        if projects not in ([], ["*"]):
+            raise ValueError(
+                "admin keys are global: projects must be [] or ['*'] "
+                "(project-scoped admin keys are not supported)")
         projects = ["*"]
     if expires_at is not None:
         expires_at = _aware(expires_at)
@@ -59,6 +71,7 @@ def _meta(row):
             "revoked_at": _aware(row.revoked_at).isoformat() if row.revoked_at else None,
             "last_used_at": _aware(row.last_used_at).isoformat() if row.last_used_at else None,
             "created_by": row.created_by,
+            "scope": "global" if row.role == "admin" else "tenant",
             "active": row.revoked_at is None and (row.expires_at is None or _aware(row.expires_at) > _now())}
 
 def _new_row(tenant_id, principal_id, role, projects, expires_at, created_by):
@@ -115,8 +128,12 @@ def _rotate_once(sessions, key_id, created_by="admin"):
         if claimed != 1:
             s.rollback()
             raise ApiKeyConflict("key is already revoked (or was just rotated/revoked)")
-        row, plaintext = _new_row(old.tenant_id, old.principal_id, old.role,
-                                  json.loads(old.projects or "[]"),
+        # Pre-v0.6.1 admin rows may carry a named tenant/projects that
+        # were never enforced; rotation reissues them as explicit
+        # global instead of perpetuating the misleading scope.
+        tenant = "*" if old.role == "admin" else old.tenant_id
+        projects = ["*"] if old.role == "admin" else json.loads(old.projects or "[]")
+        row, plaintext = _new_row(tenant, old.principal_id, old.role, projects,
                                   _aware(old.expires_at), created_by)
         s.add(row); s.commit(); s.refresh(row)
         out = _meta(row)

@@ -78,6 +78,16 @@ def _principals_cached(raw):
             raise AuthConfigError(
                 f"principal {pid!r} is a user: wildcard tenant '*' is not "
                 "allowed; global access is admin-only")
+        if role == "admin" and "tenant_id" in e and tenant != "*":
+            raise AuthConfigError(
+                f"principal {pid!r} is an admin: admins are global, so "
+                "tenant_id must be '*' or omitted (tenant-scoped admin "
+                "is not supported; a named tenant would be ignored)")
+        if role == "admin" and projects not in ([], ["*"]):
+            raise AuthConfigError(
+                f"principal {pid!r} is an admin: admins are global, so "
+                "projects must be [] or ['*'] (project-scoped admin is "
+                "not supported; explicit projects would be ignored)")
         if role == "user" and "*" in projects:
             raise AuthConfigError(
                 f"principal {pid!r} is a user: wildcard project '*' is not "

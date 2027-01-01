@@ -469,3 +469,38 @@ Admin endpoints require an explicit `admin` principal.
 - Honest limits: no DB principal/membership tables beyond the key rows
   themselves, no rate limiting, MCP remains trusted local stdio only
   and is not protected by REST/DB-key auth — do not network-expose it.
+
+## v0.6.1 — Explicit global admin keys, readiness fix, recovery
+
+- **Admin keys are global — now explicitly.** There is no
+  tenant-scoped or project-scoped admin. Creating a DB admin key with
+  a named `tenant_id` or an explicit project list is rejected (400)
+  instead of silently ignoring restrictions that were never enforced;
+  admin keys must state `tenant_id: "*"` (the API default, so it may
+  be omitted) and `projects: []` or `["*"]`, and metadata reports
+  `"scope": "global"` (user keys: `"scope": "tenant"`). The same
+  rejection applies to env principals (`LLM_COST_TRACKER_PRINCIPALS_JSON`):
+  an admin with a named tenant or explicit projects fails closed
+  (503). Rotating a pre-v0.6.1 admin row reissues it as explicit
+  global. Any admin can still create another global admin — treat
+  admin keys as root credentials.
+- **Readiness missing-vs-invalid fix.** `/ready` previously reported
+  `auth_mode: "database"` whenever an active DB key existed, even
+  with *invalid* env config that made DB-key requests return 503.
+  Now: missing env config + active DB key → ready (database mode);
+  invalid env config → 503, consistent with request behaviour;
+  missing env + no DB keys → 503.
+- **Revocation semantics.** A revoked/expired key fails on the next
+  authentication check after the revocation commits (no auth cache).
+  Revocation does not cancel requests already in flight.
+- **Emergency recovery (all admin keys lost/revoked/expired).**
+  There is deliberately no unauthenticated recovery endpoint. An
+  operator with deployment access sets a fresh
+  `LLM_COST_TRACKER_ADMIN_API_KEY` in the environment, restarts the
+  service, uses it once to `POST /api-keys` a new global admin DB
+  key, then removes the env key and restarts again. Keep the
+  temporary env secret out of shell history/logs and treat it as
+  compromised if it was ever shared. Direct database edits to
+  `api_keys` are a last resort for an authorised operator only.
+- Honest limits unchanged: no rate limiting or key-management audit
+  trail yet; MCP remains trusted local stdio only.
