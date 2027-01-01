@@ -23,6 +23,12 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+        - name: Check commit signature
+          env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REQUIRE_VERIFIED_COMMITS: ${{ vars.REQUIRE_VERIFIED_COMMITS }}
+      run: python3 scripts/check_commit_signatures.py
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
