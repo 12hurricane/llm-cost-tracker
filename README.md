@@ -234,3 +234,19 @@ be 64 hex chars, and `projects` must be a list of unique non-empty
 strings. Invalid configuration returns 503 on protected endpoints.
 Admin endpoints require an explicit `admin` principal (the explicit
 local-dev disabled mode aside).
+
+## v0.4.2 — wildcard/dev-bypass/readiness hardening
+
+- A **user** principal with `projects:["*"]` is rejected at config load
+  (fail closed, 503) — global project access is admin-role only, never a
+  wildcard membership. The legacy user key likewise rejects
+  `LLM_COST_TRACKER_USER_PROJECTS=*`. Admin principals keep global access.
+- Admin endpoints require exactly `role == "admin"`. The explicit
+  local-dev bypass (`LLM_COST_TRACKER_AUTH_DISABLED=true`, no keys) can
+  use user endpoints locally but gets **403** on pricing, budget
+  creation and reservation recovery — it is never an admin.
+- Auth configuration is validated at startup (lifespan) and via
+  `GET /ready` (200 `{"status":"ready","auth_mode":...}` or 503);
+  `GET /health` remains liveness-only. Invalid/unconfigured auth is
+  therefore visible to orchestrators instead of reporting healthy.
+  Principal parsing is cached by config text.

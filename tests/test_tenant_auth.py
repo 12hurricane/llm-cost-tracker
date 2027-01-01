@@ -89,3 +89,84 @@ def test_valid_roles_and_admin_explicit(monkeypatch):
     assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"0.06","output_per_1m":"0.09"},headers=ADMIN).status_code==201
     assert c.get("/reservations/stale",headers=ALICE).status_code==403
     assert c.get("/reservations/stale",headers=ADMIN).status_code==200
+
+# --- v0.4.2: wildcard user, dev bypass != admin, readiness --------------
+
+def test_user_wildcard_projects_rejected_fail_closed(monkeypatch):
+    c=_cfg(monkeypatch,[
+        {"id":"alice","role":"user","projects":["*"],"key_sha256":h("alice-key")},
+        {"id":"ops","role":"admin","projects":["*"],"key_sha256":h("ops-key")}])
+    # Config is invalid as a whole: nobody gets access, admin included,
+    # and alice certainly cannot reach another project any way.
+    for hdr in (ALICE, ADMIN):
+        assert c.get("/usage",params={"project_id":"p2"},headers=hdr).status_code==503
+        assert c.post("/usage",json=usage("p2","alice"),headers=hdr).status_code==503
+        assert c.get("/spending/project/p2",headers=hdr).status_code==503
+        assert c.get("/budgets",headers=hdr).status_code==503
+        assert c.get("/budgets/check",params={"project_id":"p2","user_id":"alice"},headers=hdr).status_code==503
+    assert c.get("/ready").status_code==503
+    with pytest.raises(AuthConfigError): principal_for_key("alice-key")
+    # Wildcard mixed with explicit projects is still rejected.
+    c=_cfg(monkeypatch,[{"id":"alice","role":"user","projects":["p1","*"],"key_sha256":h("alice-key")}])
+    assert c.get("/models",headers=ALICE).status_code==503
+
+def test_legacy_user_projects_wildcard_rejected(monkeypatch):
+    monkeypatch.delenv("LLM_COST_TRACKER_PRINCIPALS_JSON", raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_API_KEY","legacy")
+    monkeypatch.setenv("LLM_COST_TRACKER_USER_PROJECTS","*")
+    main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    c=TestClient(main.app)
+    assert c.get("/spending/project/anything",headers={"X-API-Key":"legacy"}).status_code==503
+    assert c.get("/ready").status_code==503
+
+def test_admin_wildcard_global_access_still_works(monkeypatch):
+    c=client(monkeypatch)  # ops admin projects ["*"], alice p1 only
+    assert c.get("/spending/project/any-project",headers=ADMIN).status_code==200
+    assert c.post("/usage",json=usage("any-project","anyone"),headers=ADMIN).status_code==201
+    assert c.get("/ready").json()=={"status":"ready","auth_mode":"configured"}
+
+def test_dev_bypass_never_admin(monkeypatch):
+    for v in ("LLM_COST_TRACKER_API_KEY","LLM_COST_TRACKER_ADMIN_API_KEY","LLM_COST_TRACKER_PRINCIPALS_JSON"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("LLM_COST_TRACKER_AUTH_DISABLED","true")
+    main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    c=TestClient(main.app)
+    assert c.get("/models").status_code==200  # local dev user access
+    assert c.get("/ready").json()["auth_mode"]=="development-disabled"
+    # Every require_admin route: 403, never success, no key needed to try.
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"}).status_code==403
+    assert c.post("/budgets",json={"scope":"project","scope_id":"p1","limit_usd":"1"}).status_code==403
+    assert c.get("/reservations/stale").status_code==403
+    assert c.post("/reservations/recovery/sweep").status_code==403
+    assert c.post("/reservations/1/reconcile",json={"action":"mark_reconciliation_required"}).status_code==403
+
+def test_readiness_invalid_and_unconfigured(monkeypatch):
+    # Invalid role / duplicate id / duplicate hash: health ok, ready 503.
+    for entries in (
+        [{"id":"x","role":"uesr","projects":[],"key_sha256":h("k")}],
+        [{"id":"a","role":"user","projects":[],"key_sha256":h("k")},
+         {"id":"a","role":"admin","projects":[],"key_sha256":h("k2")}],
+        [{"id":"a","role":"user","projects":[],"key_sha256":h("k")},
+         {"id":"b","role":"admin","projects":[],"key_sha256":h("k")}]):
+        c=_cfg(monkeypatch,entries)
+        assert c.get("/health").status_code==200
+        r=c.get("/ready"); assert r.status_code==503 and h("k") not in r.text
+    # Unconfigured (no keys, no dev flag): not ready, fail closed.
+    for v in ("LLM_COST_TRACKER_API_KEY","LLM_COST_TRACKER_ADMIN_API_KEY",
+              "LLM_COST_TRACKER_PRINCIPALS_JSON","LLM_COST_TRACKER_AUTH_DISABLED"):
+        monkeypatch.delenv(v, raising=False)
+    main.tracker=CostTracker(session_factory=make_session_factory("sqlite:///:memory:"))
+    c=TestClient(main.app)
+    assert c.get("/health").status_code==200
+    assert c.get("/ready").status_code==503
+    assert c.post("/pricing",json={"provider":"groq","model":"llama-3.1-8b-instant","input_per_1m":"1","output_per_1m":"1"}).status_code==503
+
+def test_startup_validation_records_readiness(monkeypatch):
+    c=_cfg(monkeypatch,[{"id":"alice","role":"user","projects":["*"],"key_sha256":h("alice-key")}])
+    with TestClient(main.app) as started:  # runs startup handler
+        assert started.get("/ready").status_code==503
+        assert main.app.state.auth_ready is False
+    c=client(monkeypatch)
+    with TestClient(main.app) as started:
+        assert started.get("/ready").status_code==200
+        assert main.app.state.auth_ready is True

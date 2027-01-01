@@ -13,6 +13,7 @@ def test_api_flow(monkeypatch):
     # explicit local-dev opt-in; auth fails closed without keys/flag
     monkeypatch.delenv('LLM_COST_TRACKER_API_KEY', raising=False)
     monkeypatch.delenv('LLM_COST_TRACKER_ADMIN_API_KEY', raising=False)
+    monkeypatch.delenv('LLM_COST_TRACKER_PRINCIPALS_JSON', raising=False)
     monkeypatch.setenv('LLM_COST_TRACKER_AUTH_DISABLED', 'true')
     main.tracker = fresh()
     c = TestClient(main.app)
@@ -26,8 +27,11 @@ def test_api_flow(monkeypatch):
                                  "project_id": "demo"}).json()
     assert log["pricing_version"] == 1
     assert c.get("/spending/project/demo").json()["requests"] == 1
-    c.post("/budgets", json={"scope": "project", "scope_id": "demo",
-                             "limit_usd": "0.001", "hard_limit": True})
+    # v0.4.2: dev bypass is not admin — budget creation via API is 403;
+    # seed the budget through the service layer for this flow test.
+    assert c.post("/budgets", json={"scope": "project", "scope_id": "demo",
+                                    "limit_usd": "0.001", "hard_limit": True}).status_code == 403
+    main.tracker.set_budget("project", "demo", "0.001", hard_limit=True)
     check = c.get("/budgets/check", params={"project_id": "demo",
                                             "estimated_cost_usd": "0.01"}).json()
     assert check["allowed"] is False

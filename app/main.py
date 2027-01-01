@@ -7,21 +7,36 @@ recovery require the ADMIN key; other endpoints accept either key.
 /health stays open. FAIL-CLOSED: if neither key is set, protected
 endpoints return 503 unless LLM_COST_TRACKER_AUTH_DISABLED=true is set
 explicitly (local development only — never in production; configured
-keys always win over the flag). Keys are compared in constant time and
-never stored.
+keys always win over the flag; the dev bypass never grants admin
+access). Keys are compared in constant time and never stored.
+/health is liveness only; /ready validates auth configuration.
 """
 import hmac
 import os
+from contextlib import asynccontextmanager
 from decimal import Decimal
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from .pricing import UnknownModelError
-from .auth import AuthConfigError, principal_for_key
+from .auth import AuthConfigError, principal_for_key, validate_auth_config
 from .service import BudgetExceededError, CostTracker
 
-app = FastAPI(title="LLM Cost Tracker", version="0.4.1")
+@asynccontextmanager
+async def _lifespan(app):
+    # Detect invalid auth config at startup and record readiness;
+    # protected endpoints also fail closed (503) per request.
+    try:
+        app.state.auth_mode = validate_auth_config()
+        app.state.auth_ready = True
+    except AuthConfigError:
+        app.state.auth_mode = "invalid"
+        app.state.auth_ready = False
+    yield
+
+
+app = FastAPI(title="LLM Cost Tracker", version="0.4.2", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -43,10 +58,10 @@ def require_user(principal=Depends(_principal)):
     return principal
 
 def require_admin(principal=Depends(_principal)):
-    # Explicit allow-list only. "disabled" exists solely for explicit
-    # local-dev mode (no keys configured + AUTH_DISABLED flag); any
-    # other/unknown role is denied, never treated as admin.
-    if principal.role not in ("admin", "disabled"):
+    # Exactly "admin". The explicit local-dev bypass ("disabled" role)
+    # may use user endpoints locally but NEVER admin endpoints, and no
+    # unknown/missing role is ever treated as admin.
+    if principal.role != "admin":
         raise HTTPException(403, "admin API key required")
     return principal
 
@@ -106,7 +121,19 @@ def _guard(fn):
 
 @app.get("/health")
 def health():
+    """Liveness only — says nothing about auth configuration."""
     return {"status": "ok", "service": "llm-cost-tracker"}
+
+
+@app.get("/ready")
+def ready():
+    """Readiness: 200 only if auth config is valid (or explicit local
+    dev mode); 503 on invalid/unconfigured auth. No secrets exposed."""
+    try:
+        mode = validate_auth_config()
+    except AuthConfigError as e:
+        raise HTTPException(503, f"not ready: invalid auth configuration: {e}")
+    return {"status": "ready", "auth_mode": mode}
 
 
 @app.get("/models", dependencies=[Depends(require_user)])
@@ -158,7 +185,7 @@ def list_usage(project_id: str | None = None, user_id: str | None = None, limit:
                principal=Depends(require_user)):
     if project_id: _check_project(principal, project_id)
     if user_id: _check_user(principal, user_id)
-    allowed = None if principal.role in ("admin", "disabled") or "*" in principal.projects else list(principal.projects)
+    allowed = None if principal.role in ("admin", "disabled") else list(principal.projects)
     return tracker.list_usage(project_id, user_id, limit, project_ids=allowed)
 
 

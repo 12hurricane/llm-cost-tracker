@@ -13,14 +13,19 @@ not all projects). Legacy admin key maps to admin, all projects.
 """
 import hashlib, hmac, json, os, re
 from dataclasses import dataclass
+from functools import lru_cache
 
 @dataclass(frozen=True)
 class Principal:
     id: str
-    role: str  # user | admin | disabled | unconfigured
+    role: str  # user | admin | disabled (explicit local dev only) | unconfigured
     projects: tuple = ()
     def can_project(self, project_id):
-        return self.role in ("admin", "disabled") or "*" in self.projects or project_id in self.projects
+        # Global access is a property of the admin role (or the explicit
+        # local-dev bypass), never of a "*" entry in a user principal's
+        # project list — wildcard membership for users is rejected at
+        # config load, and ignored here as defence in depth.
+        return self.role in ("admin", "disabled") or project_id in self.projects
     def can_user(self, user_id):
         return self.role in ("admin", "disabled") or user_id == self.id
 
@@ -30,7 +35,12 @@ class AuthConfigError(ValueError):
     """Invalid principal configuration; fail closed, never grant access."""
 
 def _principals():
-    raw = os.getenv("LLM_COST_TRACKER_PRINCIPALS_JSON")
+    return _principals_cached(os.getenv("LLM_COST_TRACKER_PRINCIPALS_JSON") or "")
+
+@lru_cache(maxsize=8)
+def _principals_cached(raw):
+    # Cached by config text (contains key hashes only, never plaintext
+    # keys) so validation/parsing is not repeated on every request.
     if not raw:
         return []
     try:
@@ -53,6 +63,10 @@ def _principals():
                 or any(not isinstance(x, str) or not x.strip() for x in projects)
                 or len(set(projects)) != len(projects)):
             raise AuthConfigError(f"principal {pid!r} projects must be a list of unique non-empty strings")
+        if role == "user" and "*" in projects:
+            raise AuthConfigError(
+                f"principal {pid!r} is a user: wildcard project '*' is not "
+                "allowed; list explicit projects (global access is admin-only)")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
             raise AuthConfigError(f"principal {pid!r} key_sha256 must be 64 hex characters")
         digest = digest.lower()
@@ -69,11 +83,38 @@ def configured():
                 or os.getenv("LLM_COST_TRACKER_API_KEY")
                 or os.getenv("LLM_COST_TRACKER_ADMIN_API_KEY"))
 
+def auth_disabled():
+    return os.getenv("LLM_COST_TRACKER_AUTH_DISABLED", "").strip().lower() in ("1", "true", "yes")
+
+def _legacy_user_projects():
+    projects = tuple(p.strip() for p in os.getenv(
+        "LLM_COST_TRACKER_USER_PROJECTS", "default").split(",") if p.strip())
+    if "*" in projects:
+        raise AuthConfigError(
+            "LLM_COST_TRACKER_USER_PROJECTS must list explicit projects; "
+            "wildcard '*' would grant the legacy user key global access")
+    return projects
+
+def validate_auth_config():
+    """Validate auth configuration; return the mode or raise
+    AuthConfigError. Used at startup and by the readiness endpoint so
+    invalid config is detected before protected traffic is served.
+    Error messages never contain keys or hashes."""
+    if not configured():
+        if auth_disabled():
+            return "development-disabled"
+        raise AuthConfigError(
+            "API auth is not configured: set principals/API keys "
+            "(or, local dev only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
+    _principals()            # strict principal validation (cached)
+    _legacy_user_projects()  # legacy user key must not be wildcard-scoped
+    return "configured"
+
 def principal_for_key(key):
     if not configured():
-        disabled = os.getenv("LLM_COST_TRACKER_AUTH_DISABLED", "").strip().lower() in ("1", "true", "yes")
-        return Principal("dev", "disabled", ("*",)) if disabled else Principal("", "unconfigured")
+        return Principal("dev", "disabled", ("*",)) if auth_disabled() else Principal("", "unconfigured")
     principals = _principals()  # validate config even for missing key / legacy keys: fail closed
+    _legacy_user_projects()
     if not key:
         return None
     digest = _hash(key)
@@ -85,7 +126,6 @@ def principal_for_key(key):
         return Principal("admin", "admin", ("*",))
     user = os.getenv("LLM_COST_TRACKER_API_KEY")
     if user and hmac.compare_digest(key, user):
-        projects = tuple(p.strip() for p in os.getenv(
-            "LLM_COST_TRACKER_USER_PROJECTS", "default").split(",") if p.strip())
-        return Principal(os.getenv("LLM_COST_TRACKER_USER_ID", "default"), "user", projects)
+        return Principal(os.getenv("LLM_COST_TRACKER_USER_ID", "default"),
+                         "user", _legacy_user_projects())
     return None
