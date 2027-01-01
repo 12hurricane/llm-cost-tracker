@@ -40,7 +40,7 @@ async def _lifespan(app):
     yield
 
 
-app = FastAPI(title="LLM Cost Tracker", version="0.9.3", lifespan=_lifespan)
+app = FastAPI(title="LLM Cost Tracker", version="0.9.4", lifespan=_lifespan)
 tracker = CostTracker()
 
 
@@ -449,6 +449,15 @@ def list_api_key_audit_events(request: Request, tenant_id: str | None = None,
                                           key_id, event_type, limit)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+@app.post("/api-keys/emergency-revoke-admins")
+def emergency_revoke_admins(request: Request,
+                            principal=Depends(require_admin)):
+    """Admin only: revoke ALL DB admin keys at once (leaked root key
+    response). Env break-glass admin is unaffected for recovery."""
+    _admin_key_op(request, principal)
+    return _apikeys.emergency_revoke_admin_keys(
+        tracker.session_factory, actor_id=principal.id)
 
 @app.post("/api-keys/{key_id}/revoke")
 def revoke_api_key(key_id: str, request: Request,

@@ -803,3 +803,27 @@ on them still consume `auth_fail`). MCP is unchanged (local stdio,
 operator-configured credential). Remaining gaps: no request-body/
 prompt size caps or per-tenant storage quotas yet; fixed-window
 boundary bursts as noted in v0.9.0.
+
+## v0.9.4 — short-lived global admin keys + emergency revoke
+
+DB admin keys are global root credentials, so they are now
+short-lived by construction: creation and rotation always set an
+expiry (default 30 days, `LLM_COST_TRACKER_ADMIN_KEY_DEFAULT_DAYS`)
+and reject expiries beyond the hard cap (default 90 days,
+`LLM_COST_TRACKER_ADMIN_KEY_MAX_DAYS`; invalid policy fails closed).
+Rotate before expiry instead of issuing long-lived root keys.
+Existing pre-v0.9.4 admin keys are not silently invalidated — they
+keep working until revoked/expired — but rotating one reissues it
+under the cap. Rotation copies role/scope from the stored row only,
+so it can never escalate a user key to admin. User keys are
+unchanged (expiry optional).
+
+Emergency procedure for a leaked admin key:
+`POST /api-keys/emergency-revoke-admins` (admin only, rate-limited
+as `admin_key_ops`) revokes every DB admin key in one transaction,
+auditing each revocation; revoked keys fail on the next request and
+user keys are untouched. Recovery: authenticate with the
+env-configured break-glass admin credential (unaffected by the
+emergency revoke), create a fresh capped DB admin key, then remove
+the env credential and restart. Never keep the break-glass
+credential configured during normal operation.

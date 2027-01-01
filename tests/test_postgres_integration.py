@@ -1294,3 +1294,35 @@ def test_pg_rate_limit_expanded_scopes(pg, monkeypatch):
     assert c.post("/pricing", json=body, headers=hdr).status_code == 201
     r = c.post("/pricing", json=body, headers=hdr)
     assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1
+
+
+def test_pg_admin_key_expiry_cap_and_emergency_revoke(pg):
+    """v0.9.4 on PostgreSQL: admin expiry default/cap, rotation of a
+    legacy no-expiry admin comes under the cap without escalation,
+    emergency revoke kills all DB admins (user untouched), recovery
+    mints a fresh capped admin."""
+    from sqlalchemy import select, update
+    from app import apikeys
+    from app.store import ApiKey
+    sessions = pg().session_factory
+    a = apikeys.create_api_key(sessions, "*", "root2", "admin")
+    exp = datetime.fromisoformat(a["expires_at"])
+    assert timedelta(days=29) < exp - datetime.now(timezone.utc) \
+        <= timedelta(days=30)
+    with pytest.raises(ValueError):
+        apikeys.create_api_key(
+            sessions, "*", "root3", "admin",
+            expires_at=datetime.now(timezone.utc) + timedelta(days=365))
+    with sessions() as s:  # legacy pre-cap admin
+        s.execute(update(ApiKey).where(ApiKey.key_id == a["key_id"])
+                  .values(expires_at=None)); s.commit()
+    rot = apikeys.rotate_api_key(sessions, a["key_id"])
+    assert rot["role"] == "admin" and rot["expires_at"] is not None
+    u = apikeys.create_api_key(sessions, "acme", "alice", "user", ["p1"])
+    out = apikeys.emergency_revoke_admin_keys(sessions, actor_id="ops")
+    assert out["revoked_admin_keys"] == 1
+    assert apikeys.principal_for_db_key(sessions, rot["api_key"]) is False
+    assert apikeys.principal_for_db_key(sessions, u["api_key"]) is not False
+    fresh = apikeys.create_api_key(sessions, "*", "recovered", "admin")
+    assert fresh["expires_at"] is not None
+    assert apikeys.emergency_revoke_admin_keys(sessions)["revoked_admin_keys"] == 1

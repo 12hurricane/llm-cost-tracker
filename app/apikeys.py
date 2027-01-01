@@ -7,8 +7,8 @@ the public key_id + hmac.compare_digest avoids timing oracles.
 Revocation/rotation are single conditional UPDATEs, so concurrent
 operations cannot both succeed and a revoked key fails on the very
 next request (no auth cache)."""
-import hashlib, hmac, json, re, secrets
-from datetime import datetime, timezone
+import hashlib, hmac, json, os, re, secrets
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
@@ -26,6 +26,40 @@ def _now(): return datetime.now(timezone.utc)
 def _aware(dt):
     return dt if dt is None or dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 def _hash(secret): return hashlib.sha256(secret.encode()).hexdigest()
+
+# v0.9.4: DB admin keys are global root credentials, so they are
+# short-lived by construction. Creation/rotation always sets an
+# expiry (default 30 days) and rejects anything beyond the cap
+# (default 90 days). Existing pre-v0.9.4 admin keys are NOT
+# silently invalidated: they keep working until revoked/expired,
+# but rotating one reissues it under the cap. Env-configured admin
+# credentials are the documented break-glass recovery path and are
+# unaffected (operator-controlled, removed after recovery).
+def _admin_expiry_policy():
+    try:
+        default = int(os.getenv(
+            "LLM_COST_TRACKER_ADMIN_KEY_DEFAULT_DAYS", "30"))
+        maximum = int(os.getenv(
+            "LLM_COST_TRACKER_ADMIN_KEY_MAX_DAYS", "90"))
+    except ValueError:
+        raise ValueError("admin key expiry policy must be whole days")
+    if default < 1 or maximum < 1 or default > maximum:
+        raise ValueError(
+            "admin key expiry policy invalid: require "
+            "1 <= default days <= max days")
+    return default, maximum
+
+def _admin_expires_at(expires_at):
+    default, maximum = _admin_expiry_policy()
+    now = _now()
+    if expires_at is None:
+        return now + timedelta(days=default)
+    expires_at = _aware(expires_at)
+    if expires_at > now + timedelta(days=maximum):
+        raise ValueError(
+            f"admin keys expire within {maximum} days at most; "
+            "rotate instead of issuing a long-lived root key")
+    return expires_at
 
 def _validate(tenant_id, principal_id, role, projects, expires_at):
     if role not in ("user", "admin"):
@@ -78,6 +112,8 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
         expires_at = _aware(expires_at)
         if expires_at <= _now():
             raise ValueError("expires_at must be in the future")
+    if role == "admin":
+        expires_at = _admin_expires_at(expires_at)
     return tenant_id, principal_id, projects, expires_at
 
 _AUDIT_EVENT_TYPES = ("created", "revoked", "rotated",
@@ -272,14 +308,21 @@ def _rotate_once(sessions, key_id, created_by="admin"):
         # global instead of perpetuating the misleading scope.
         tenant = "*" if old.role == "admin" else old.tenant_id
         projects = ["*"] if old.role == "admin" else json.loads(old.projects or "[]")
+        # Role/scope are copied from the stored row only — rotation
+        # can never escalate a user key to admin or widen scope.
+        # Admin rotation starts a fresh capped lifetime (legacy
+        # no-expiry/long-lived admin keys come under the cap);
+        # user rotation preserves the original expiry.
+        new_expiry = None if old.role == "admin" \
+            else _aware(old.expires_at)
         try:  # never perpetuate a pre-fix wildcard user row
-            tenant, principal_id, projects, _ = _validate(
-                tenant, old.principal_id, old.role, projects, None)
+            tenant, principal_id, projects, new_expiry = _validate(
+                tenant, old.principal_id, old.role, projects, new_expiry)
         except ValueError as e:
             s.rollback()
             raise ApiKeyConflict(f"cannot rotate key with invalid scope: {e}")
         row, plaintext = _new_row(tenant, principal_id, old.role, projects,
-                                  _aware(old.expires_at), created_by)
+                                  new_expiry, created_by)
         s.add(row)
         _audit(s, "rotated", old, created_by, {"rotated_to": row.key_id})
         # rotated_from is optional and must be exact-format; a
@@ -388,6 +431,32 @@ def _retry_locked(fn):
             if "locked" not in str(e).lower() or attempt == 9:
                 raise
             time.sleep(0.02 * (attempt + 1))
+
+def _emergency_revoke_admins_once(sessions, actor_id="admin"):
+    """Revoke every active DB admin key in one transaction, auditing
+    each transition. Env break-glass credentials are untouched, so
+    documented recovery (env admin -> create fresh capped DB admin
+    -> remove env credential) still works. Conditional UPDATEs mean
+    concurrent emergency calls/rotations claim each key once."""
+    with sessions() as s:
+        rows = s.scalars(select(ApiKey).where(
+            ApiKey.role == "admin",
+            ApiKey.revoked_at.is_(None))).all()
+        revoked = []
+        for row in rows:
+            claimed = s.execute(update(ApiKey).where(
+                ApiKey.id == row.id, ApiKey.revoked_at.is_(None))
+                .values(revoked_at=_now())).rowcount
+            if claimed == 1:
+                _audit(s, "revoked", row, actor_id)
+                revoked.append(_safe_key_id(row.key_id))
+        s.commit()
+        return {"revoked_admin_keys": len(revoked),
+                "key_ids": revoked}
+
+def emergency_revoke_admin_keys(sessions, actor_id="admin"):
+    return _retry_locked(
+        lambda: _emergency_revoke_admins_once(sessions, actor_id))
 
 def list_audit_events(sessions, tenant_id=None, key_id=None,
                       event_type=None, limit=100):
