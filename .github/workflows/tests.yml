@@ -13,11 +13,11 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: testdb
+          POSTGRES_DB: llm_cost_tracker_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-cmd "pg_isready -U postgres -d llm_cost_tracker_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -33,9 +33,31 @@ jobs:
           pip install -r requirements.txt
       - name: Run tests (SQLite)
         run: python -m pytest -q -m "not postgres"
+      - name: Provision least-privilege PostgreSQL test role
+        env:
+          BOOTSTRAP_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/llm_cost_tracker_test
+        run: |
+          python - <<'PY'
+          import os
+
+          import psycopg
+
+          statements = [
+              "CREATE ROLE lct_test LOGIN PASSWORD 'lct_test' "
+              "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
+              "REVOKE ALL ON DATABASE llm_cost_tracker_test FROM PUBLIC",
+              "GRANT CONNECT, CREATE ON DATABASE llm_cost_tracker_test TO lct_test",
+              "REVOKE ALL ON SCHEMA public FROM PUBLIC",
+              "GRANT CREATE, USAGE ON SCHEMA public TO lct_test",
+          ]
+          with psycopg.connect(os.environ["BOOTSTRAP_DATABASE_URL"], autocommit=True) as conn:
+              with conn.cursor() as cur:
+                  for statement in statements:
+                      cur.execute(statement)
+          PY
       - name: Run PostgreSQL integration tests
         env:
           POSTGRES_TESTS_REQUIRED: "1"
-          TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/testdb
+          TEST_DATABASE_URL: postgresql+psycopg://lct_test:lct_test@localhost:5432/llm_cost_tracker_test
           ALLOW_DESTRUCTIVE_PG_TESTS: "1"
         run: python -m pytest -q -m postgres
