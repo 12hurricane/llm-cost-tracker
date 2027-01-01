@@ -701,4 +701,8 @@ Header-shaped values (e.g. `Authorization: Basic ...`) cannot enter the
 audit trail, and pre-policy stored values that fail today's policy are
 withheld on read, never returned or copied into new events. This is a
 bounded identifier policy, not generic secret detection: a short
-low-entropy secret is indistinguishable from an identifier.
+low-entropy secret is indistinguishable from an identifier. The same
+withholding applies to API-key metadata responses (list/create/revoke/
+rotate): unsafe historical tenant/principal/project/created_by values
+are returned as `[withheld]`, valid values unchanged, stored rows
+never silently modified.

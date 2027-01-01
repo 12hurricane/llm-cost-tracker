@@ -171,15 +171,32 @@ def _audit(s, event_type, row, actor_id, detail=None):
         actor_id=actor or "admin", detail=json.dumps(detail)))
 
 
+def _safe_meta_identity(value, allow_wildcard=False):
+    """Historical rows predate identity validation: never return a
+    stored token/header/hash-shaped identity from key metadata
+    (same policy as the audit read path). Valid values unchanged."""
+    return value if isinstance(value, str) and \
+        valid_identity(value, allow_wildcard=allow_wildcard) \
+        else "[withheld]"
+
 def _meta(row):
-    return {"key_id": row.key_id, "tenant_id": row.tenant_id,
-            "principal_id": row.principal_id, "role": row.role,
-            "projects": json.loads(row.projects or "[]"),
+    try:
+        projects = json.loads(row.projects or "[]")
+    except Exception:
+        projects = []
+    if not isinstance(projects, list):
+        projects = []
+    return {"key_id": row.key_id if isinstance(row.key_id, str)
+            and _ROW_KEY_ID_RE.match(row.key_id) else "[withheld]",
+            "tenant_id": _safe_meta_identity(row.tenant_id, True),
+            "principal_id": _safe_meta_identity(row.principal_id),
+            "role": row.role,
+            "projects": [_safe_meta_identity(x, True) for x in projects],
             "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
             "expires_at": _aware(row.expires_at).isoformat() if row.expires_at else None,
             "revoked_at": _aware(row.revoked_at).isoformat() if row.revoked_at else None,
             "last_used_at": _aware(row.last_used_at).isoformat() if row.last_used_at else None,
-            "created_by": row.created_by,
+            "created_by": _safe_meta_identity(row.created_by),
             "scope": "global" if row.role == "admin" else "tenant",
             "active": row.revoked_at is None and (row.expires_at is None or _aware(row.expires_at) > _now())}
 
@@ -269,7 +286,8 @@ def _rotate_once(sessions, key_id, created_by="admin"):
         s.commit(); s.refresh(row)
         out = _meta(row)
     out["api_key"] = plaintext
-    out["rotated_from"] = key_id
+    out["rotated_from"] = key_id if _KEY_ID_RE.match(key_id) \
+        else "[withheld]"
     return out
 
 def has_active_api_key(sessions):

@@ -1010,3 +1010,28 @@ def test_pg_audit_metadata_allowlist(pg):
     assert "Authorization: Basic" not in json.dumps(events)
     assert token not in json.dumps(events)
     assert {"rotated_to": rot["key_id"]} in [e["detail"] for e in events]
+
+
+def test_pg_historical_key_metadata_withheld(pg):
+    """_meta withholds token-shaped historical identities on PG too."""
+    import base64 as _b64
+    from sqlalchemy import select as sa_select
+    from app import apikeys
+    from app.store import ApiKey
+    factory = pg().session_factory
+    token = _b64.urlsafe_b64encode(
+        hashlib.sha256(b"fake").digest()).decode().rstrip("=")
+    k = apikeys.create_api_key(factory, tenant_id="acme",
+                               principal_id="alice", role="user",
+                               projects=["production"], created_by="ops")
+    with factory() as s:
+        row = s.scalar(sa_select(ApiKey))
+        row.tenant_id, row.principal_id = token, "sk-" + token
+        row.projects = json.dumps(["production", token])
+        row.created_by = token
+        s.commit()
+    meta = apikeys.list_api_keys(factory)[0]
+    assert token not in json.dumps(meta)
+    assert meta["projects"] == ["production", "[withheld]"]
+    revoked = apikeys.revoke_api_key(factory, k["key_id"])
+    assert token not in json.dumps(revoked)
