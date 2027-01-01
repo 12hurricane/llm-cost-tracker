@@ -827,3 +827,38 @@ env-configured break-glass admin credential (unaffected by the
 emergency revoke), create a fresh capped DB admin key, then remove
 the env credential and restart. Never keep the break-glass
 credential configured during normal operation.
+
+## v0.9.5 — audit hash chain (tamper-evidence)
+
+Threat model: ordinary application users cannot modify audit rows
+(no update/delete endpoint), but a privileged database operator
+could. Each API-key audit event now carries a global `sequence`,
+`prev_hash`, and `event_hash` (SHA-256 over a canonical encoding of
+every stored field), and a singleton head row
+(`api_key_audit_chain_head`) pins the latest sequence/hash. Appends
+lock the head row inside the same transaction as the recorded
+create/revoke/rotate, so concurrent writers serialise (PostgreSQL
+row lock; SQLite write lock + bounded retry) and the chain cannot
+fork or reuse a sequence; a failed audit insert rolls the head
+advance back with the operation.
+
+Verify with `GET /api-keys/audit-events/verify` (admin only,
+`admin_read` rate limit): it recomputes the whole chain and compares
+the tip against the head pin, detecting modified, deleted,
+reordered, and inserted events and truncation. Audit-event listing
+now includes `sequence`/`prev_hash`/`event_hash`. Historical
+pre-v0.9.5 rows are chained in id order by the migration (SQLite +
+PostgreSQL, inside the existing single migration transaction);
+already-chained rows are verified at startup, never re-hashed — a
+mismatch fails startup closed instead of blessing tampered rows.
+Note the backfill anchors historical rows only from upgrade onward;
+it cannot prove they were untampered before.
+
+Limits, stated plainly: this is tamper-EVIDENCE, not
+tamper-proofing. An operator who can rewrite every event AND the
+head row can recompute a self-consistent chain. To detect that,
+anchor the verify endpoint's `head_hash` outside the database
+(e.g. periodically record it in a separate system/log you control)
+and compare later. No external infrastructure is added by default.
+No secrets enter the chain: hashed fields are the same allowlisted
+audit metadata as before.
