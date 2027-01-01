@@ -18,53 +18,37 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from .pricing import UnknownModelError
+from .auth import principal_for_key
 from .service import BudgetExceededError, CostTracker
 
-app = FastAPI(title="LLM Cost Tracker", version="0.3.1")
+app = FastAPI(title="LLM Cost Tracker", version="0.4.0")
 tracker = CostTracker()
 
 
-def _auth_explicitly_disabled() -> bool:
-    return os.getenv("LLM_COST_TRACKER_AUTH_DISABLED", "").strip().lower() in (
-        "1", "true", "yes")
-
-
-def _role_for_key(key: str | None) -> str | None:
-    """'admin' | 'user' | None (invalid) | 'disabled' (explicit dev mode)
-    | 'unconfigured' (no keys and no explicit opt-out: fail closed)."""
-    admin = os.getenv("LLM_COST_TRACKER_ADMIN_API_KEY") or None
-    user = os.getenv("LLM_COST_TRACKER_API_KEY") or None
-    if admin is None and user is None:
-        return "disabled" if _auth_explicitly_disabled() else "unconfigured"
-    if key:
-        if admin and hmac.compare_digest(key, admin):
-            return "admin"
-        if user and hmac.compare_digest(key, user):
-            return "user"
-    return None
-
-
-def _require(role: str | None, admin_only: bool):
-    if role == "unconfigured":
-        raise HTTPException(
-            503, "API auth is not configured: set LLM_COST_TRACKER_API_KEY "
-                 "and/or LLM_COST_TRACKER_ADMIN_API_KEY (or, for local "
-                 "development only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
-    if role is None:
+def _principal(x_api_key: str | None = Header(default=None)):
+    principal = principal_for_key(x_api_key)
+    if principal is not None and principal.role == "unconfigured":
+        raise HTTPException(503, "API auth is not configured: set principals/API keys "
+                                 "(or, local dev only, LLM_COST_TRACKER_AUTH_DISABLED=true)")
+    if principal is None:
         raise HTTPException(401, "missing or invalid X-API-Key")
-    if admin_only and role == "user":
+    return principal
+
+def require_user(principal=Depends(_principal)):
+    return principal
+
+def require_admin(principal=Depends(_principal)):
+    if principal.role == "user":
         raise HTTPException(403, "admin API key required")
-    # admin, user (non-admin routes), or explicit dev-mode disabled
+    return principal
 
+def _check_project(principal, project_id):
+    if not principal.can_project(project_id):
+        raise HTTPException(403, "principal is not a member of this project")
 
-def require_user(x_api_key: str | None = Header(default=None)):
-    _require(_role_for_key(x_api_key), admin_only=False)
-
-
-def require_admin(x_api_key: str | None = Header(default=None)):
-    _require(_role_for_key(x_api_key), admin_only=True)
-
-
+def _check_user(principal, user_id):
+    if not principal.can_user(user_id):
+        raise HTTPException(403, "principal cannot access another user")
 
 class EstimateIn(BaseModel):
     provider: str
@@ -150,8 +134,9 @@ def estimate(body: EstimateIn):
                                            input_tokens=body.input_tokens))
 
 
-@app.post("/usage", status_code=201, dependencies=[Depends(require_user)])
-def log_usage(body: UsageIn):
+@app.post("/usage", status_code=201)
+def log_usage(body: UsageIn, principal=Depends(require_user)):
+    _check_project(principal, body.project_id); _check_user(principal, body.user_id)
     return _guard(lambda: tracker.log_usage(
         body.provider, body.model, body.input_tokens, body.output_tokens,
         cached_input_tokens=body.cached_input_tokens, project_id=body.project_id,
@@ -160,18 +145,24 @@ def log_usage(body: UsageIn):
         idempotency_key=body.idempotency_key))
 
 
-@app.get("/usage", dependencies=[Depends(require_user)])
-def list_usage(project_id: str | None = None, user_id: str | None = None, limit: int = 100):
-    return tracker.list_usage(project_id, user_id, limit)
+@app.get("/usage")
+def list_usage(project_id: str | None = None, user_id: str | None = None, limit: int = 100,
+               principal=Depends(require_user)):
+    if project_id: _check_project(principal, project_id)
+    if user_id: _check_user(principal, user_id)
+    allowed = None if principal.role in ("admin", "disabled") or "*" in principal.projects else list(principal.projects)
+    return tracker.list_usage(project_id, user_id, limit, project_ids=allowed)
 
 
-@app.get("/spending/project/{project_id}", dependencies=[Depends(require_user)])
-def project_spending(project_id: str):
+@app.get("/spending/project/{project_id}")
+def project_spending(project_id: str, principal=Depends(require_user)):
+    _check_project(principal, project_id)
     return tracker.spending("project", project_id)
 
 
-@app.get("/spending/user/{user_id}", dependencies=[Depends(require_user)])
-def user_spending(user_id: str):
+@app.get("/spending/user/{user_id}")
+def user_spending(user_id: str, principal=Depends(require_user)):
+    _check_user(principal, user_id)
     return tracker.spending("user", user_id)
 
 
@@ -181,14 +172,19 @@ def set_budget(body: BudgetIn):
                                              body.period, body.hard_limit))
 
 
-@app.get("/budgets", dependencies=[Depends(require_user)])
-def budgets():
-    return tracker.list_budgets()
+@app.get("/budgets")
+def budgets(principal=Depends(require_user)):
+    rows = tracker.list_budgets()
+    if principal.role in ("admin", "disabled"):
+        return rows
+    return [b for b in rows if (b["scope"] == "project" and principal.can_project(b["scope_id"]))
+            or (b["scope"] == "user" and principal.can_user(b["scope_id"]))]
 
 
-@app.get("/budgets/check", dependencies=[Depends(require_user)])
+@app.get("/budgets/check")
 def check_budget(project_id: str = "default", user_id: str = "default",
-                 estimated_cost_usd: str | None = None):
+                 estimated_cost_usd: str | None = None, principal=Depends(require_user)):
+    _check_project(principal, project_id); _check_user(principal, user_id)
     return tracker.check_budget(project_id, user_id, estimated_cost_usd)
 
 

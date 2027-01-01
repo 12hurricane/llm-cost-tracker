@@ -145,9 +145,11 @@ class CostTracker:
                 Decimal(str(actual)) - Decimal(str(estimated_cost)))
         return result
 
-    def list_usage(self, project_id=None, user_id=None, limit=100):
+    def list_usage(self, project_id=None, user_id=None, limit=100, project_ids=None):
         with self._sessions() as s:
             q = select(UsageLog).order_by(UsageLog.id.desc()).limit(limit)
+            if project_ids is not None:
+                q = q.where(UsageLog.project_id.in_(project_ids))
             if project_id:
                 q = q.where(UsageLog.project_id == project_id)
             if user_id:

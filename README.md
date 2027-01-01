@@ -209,3 +209,18 @@ both on every push. The PostgreSQL suite immediately caught a real
 bug SQLite hid: `budget_reservations.status` was VARCHAR(20) but
 `reconciliation_required` is 23 characters — now VARCHAR(30), with a
 migration widening existing PostgreSQL databases.
+
+## v0.4.0 — tenant authorization
+
+API keys now map to a **principal** with explicit **project membership**.
+Configure hashed keys (never plaintext) via
+`LLM_COST_TRACKER_PRINCIPALS_JSON`:
+`[{"id":"alice","role":"user","projects":["hr-rag"],"key_sha256":"<sha256 hex>"}]`
+(hash: `python3 -c "import hashlib,getpass;print(hashlib.sha256(getpass.getpass().encode()).hexdigest())"`).
+Enforced on `POST/GET /usage`, `/spending/project|user`, `GET /budgets`
+(filtered) and `/budgets/check`: a user principal can only log/query its
+own projects and its own user_id; admin principals (`projects:["*"]`)
+retain pricing/budget/recovery access. Legacy single user key is scoped to
+`LLM_COST_TRACKER_USER_PROJECTS` (default `default` project only) and
+`LLM_COST_TRACKER_USER_ID` (default `default`). MCP remains a local stdio
+tool — do not expose it over a network without equivalent authorization.
