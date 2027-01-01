@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from .cost import calculate_cost
 from .pricing import PricingStore
@@ -24,7 +25,8 @@ class BudgetExceededError(RuntimeError):
 class CostTracker:
     def __init__(self, session_factory=None, pricing: PricingStore | None = None):
         self._sessions = session_factory or make_session_factory()
-        self.pricing = pricing or PricingStore()
+        # DB-backed pricing: manually added versions survive restarts.
+        self.pricing = pricing or PricingStore(session_factory=self._sessions)
         self._reserve_lock = threading.Lock()  # serialises reserve check+insert; Postgres also row-locks budgets
 
     # ---- R1: estimation -------------------------------------------------
@@ -48,24 +50,52 @@ class CostTracker:
     # ---- R2: actual usage logging + estimate-vs-actual ------------------
     def log_usage(self, provider, model, input_tokens, output_tokens,
                   cached_input_tokens=0, project_id="default", user_id="default",
-                  estimated_input_tokens=None, estimated_cost=None) -> dict:
+                  estimated_input_tokens=None, estimated_cost=None,
+                  idempotency_key=None) -> dict:
+        """Record provider-reported usage. This is usage *ingestion*: hard
+        budget enforcement happens pre-request via reserve_budget/SDK, a
+        direct log records spend that already happened. With an
+        idempotency_key, a retry returns the original log, never a copy."""
         price = self.pricing.current(provider, model)
         actual = calculate_cost(price, input_tokens, output_tokens, cached_input_tokens)
-        with self._sessions() as s:
-            row = UsageLog(
-                provider=provider, model=model, project_id=project_id, user_id=user_id,
-                input_tokens=input_tokens, output_tokens=output_tokens,
-                cached_input_tokens=cached_input_tokens, actual_cost=actual,
-                estimated_input_tokens=estimated_input_tokens,
-                estimated_cost=Decimal(str(estimated_cost)) if estimated_cost is not None else None,
-                pricing_version=price.version)
-            s.add(row)
-            s.commit()
-            result = self._log_dict(row)
-            alerts = self._evaluate_budgets(s, project_id, user_id)
+        try:
+            with self._sessions() as s:
+                if idempotency_key is not None:
+                    existing = s.scalar(select(UsageLog).where(
+                        UsageLog.idempotency_key == idempotency_key))
+                    if existing is not None:
+                        return self._finish_log(self._log_dict(existing),
+                                                existing.actual_cost, estimated_cost)
+                row = UsageLog(
+                    provider=provider, model=model, project_id=project_id, user_id=user_id,
+                    input_tokens=input_tokens, output_tokens=output_tokens,
+                    cached_input_tokens=cached_input_tokens, actual_cost=actual,
+                    estimated_input_tokens=estimated_input_tokens,
+                    estimated_cost=Decimal(str(estimated_cost)) if estimated_cost is not None else None,
+                    pricing_version=price.version, idempotency_key=idempotency_key)
+                s.add(row)
+                s.flush()  # assign id; alerts see this row in the same txn
+                alerts = self._evaluate_budgets(s, project_id, user_id)
+                result = self._log_dict(row)
+                s.commit()  # usage log + alerts: one transaction
+        except IntegrityError:
+            # Concurrent retry with the same key won; return its log.
+            with self._sessions() as s:
+                existing = s.scalar(select(UsageLog).where(
+                    UsageLog.idempotency_key == idempotency_key))
+                if existing is None:
+                    raise
+                return self._finish_log(self._log_dict(existing),
+                                        existing.actual_cost, estimated_cost)
         result["alerts_triggered"] = alerts
+        return self._finish_log(result, actual, estimated_cost)
+
+    @staticmethod
+    def _finish_log(result, actual, estimated_cost):
+        result.setdefault("alerts_triggered", [])
         if estimated_cost is not None:
-            result["estimate_vs_actual_usd"] = str(actual - Decimal(str(estimated_cost)))
+            result["estimate_vs_actual_usd"] = str(
+                Decimal(str(actual)) - Decimal(str(estimated_cost)))
         return result
 
     def list_usage(self, project_id=None, user_id=None, limit=100):
@@ -139,45 +169,108 @@ class CostTracker:
         total=s.scalar(select(func.coalesce(func.sum(BudgetReservation.amount_usd),0)).where(col==budget.scope_id,BudgetReservation.status=="reserved",BudgetReservation.created_at>=start))
         return Decimal(str(total))
 
-    def reserve_budget(self, project_id="default", user_id="default", estimated_cost=0) -> dict:
+    def reserve_budget(self, project_id="default", user_id="default", estimated_cost=0,
+                       provider=None, model=None, pricing_version=None) -> dict:
         """Atomic hold: spent + active reservations + estimate must fit hard limits.
         Lock makes check+insert atomic in-process; SELECT..FOR UPDATE locks budget
-        rows on PostgreSQL for multi-process safety (SQLite ignores FOR UPDATE)."""
-        est=Decimal(str(estimated_cost))
+        rows on PostgreSQL for multi-process safety (SQLite ignores FOR UPDATE).
+        Pins provider/model/pricing_version: settlement prices actual usage
+        with exactly that version, even if pricing changes mid-request."""
+        est = Decimal(str(estimated_cost))
+        if provider is not None and model is not None and pricing_version is None:
+            pricing_version = self.pricing.current(provider, model).version
+        if pricing_version is not None:
+            if provider is None or model is None:
+                raise ValueError("pricing_version pin requires provider and model")
+            self.pricing.get_version(provider, model, pricing_version)  # must exist
         with self._reserve_lock, self._sessions() as s:
-            budgets=list(s.scalars(select(Budget).where(((Budget.scope=="project")&(Budget.scope_id==project_id))|((Budget.scope=="user")&(Budget.scope_id==user_id))).with_for_update()))
+            budgets = list(s.scalars(select(Budget).where(
+                ((Budget.scope == "project") & (Budget.scope_id == project_id)) |
+                ((Budget.scope == "user") & (Budget.scope_id == user_id))).with_for_update()))
             for b in budgets:
-                if b.hard_limit and self._spent_in_period(s,b)+self._reserved_in_period(s,b)+est > b.limit_usd:
+                if b.hard_limit and self._spent_in_period(s, b) + self._reserved_in_period(s, b) + est > b.limit_usd:
                     raise BudgetExceededError(f"Hard budget limit would be exceeded (incl. reservations) for {b.scope}={b.scope_id}")
-            r=BudgetReservation(project_id=project_id,user_id=user_id,amount_usd=est)
+            r = BudgetReservation(project_id=project_id, user_id=user_id, amount_usd=est,
+                                  provider=provider, model=model,
+                                  pricing_version=pricing_version)
             s.add(r); s.commit()
-            return {"id":r.id,"project_id":project_id,"user_id":user_id,"amount_usd":str(est),"status":r.status}
+            return {"id": r.id, "project_id": project_id, "user_id": user_id,
+                    "amount_usd": str(est), "status": r.status,
+                    "provider": provider, "model": model,
+                    "pricing_version": pricing_version}
 
     def release_reservation(self, reservation_id) -> dict:
         with self._reserve_lock, self._sessions() as s:
-            r=s.get(BudgetReservation,reservation_id)
+            r = s.get(BudgetReservation, reservation_id)
             if r is None: raise ValueError("reservation not found")
-            if r.status=="reserved": r.status="released"; s.commit()
-            return {"id":r.id,"status":r.status,"amount_usd":str(r.amount_usd)}
+            if r.status == "reserved": r.status = "released"; s.commit()
+            return {"id": r.id, "status": r.status, "amount_usd": str(r.amount_usd)}
 
-    def settle_reservation(self, reservation_id, provider, model, input_tokens, output_tokens, cached_input_tokens=0, estimated_input_tokens=None, estimated_cost=None) -> dict:
-        """Log actual usage and settle hold in one step; idempotent-safe: only reserved settles."""
-        with self._reserve_lock, self._sessions() as s:
-            r=s.get(BudgetReservation,reservation_id)
-            if r is None: raise ValueError("reservation not found")
-            if r.status!="reserved": raise ValueError(f"reservation already {r.status}")
-            project_id,user_id=r.project_id,r.user_id
-            r.status="settling"; s.commit()  # claim before logging, prevents double-settle
+    def settle_reservation(self, reservation_id, provider, model, input_tokens,
+                           output_tokens, cached_input_tokens=0,
+                           estimated_input_tokens=None, estimated_cost=None) -> dict:
+        """Settle a hold with actual usage in ONE transaction: usage-log
+        insert + reservation settled + budget alerts commit together or not
+        at all (no intermediate 'settling' state, no crash window leaving a
+        log without a settled reservation or vice versa).
+
+        Idempotent: settling an already-settled reservation returns the
+        original log and records nothing new; the unique
+        usage_logs.reservation_id constraint enforces this in the DB too.
+        Actual cost uses the pricing version pinned at reserve time."""
         try:
-            log=self.log_usage(provider,model,input_tokens,output_tokens,cached_input_tokens,project_id,user_id,estimated_input_tokens,estimated_cost)
-        except Exception:
+            with self._reserve_lock, self._sessions() as s:
+                r = s.scalar(select(BudgetReservation).where(
+                    BudgetReservation.id == reservation_id).with_for_update())
+                if r is None: raise ValueError("reservation not found")
+                if r.status == "settled":
+                    log = s.get(UsageLog, r.usage_log_id) if r.usage_log_id else s.scalar(
+                        select(UsageLog).where(UsageLog.reservation_id == r.id))
+                    if log is None: raise ValueError("settled reservation has no usage log")
+                    result = self._log_dict(log)
+                    result["reservation"] = {"id": r.id, "status": "settled"}
+                    return self._finish_log(result, log.actual_cost, estimated_cost)
+                if r.status != "reserved":
+                    raise ValueError(f"reservation already {r.status}")
+                if r.provider is not None and (r.provider, r.model) != (provider, model):
+                    raise ValueError(
+                        f"reservation pinned to {r.provider}/{r.model}, "
+                        f"cannot settle as {provider}/{model}")
+                price = (self.pricing.get_version(provider, model, r.pricing_version)
+                         if r.pricing_version is not None
+                         else self.pricing.current(provider, model))
+                actual = calculate_cost(price, input_tokens, output_tokens,
+                                        cached_input_tokens)
+                row = UsageLog(
+                    provider=provider, model=model,
+                    project_id=r.project_id, user_id=r.user_id,
+                    input_tokens=input_tokens, output_tokens=output_tokens,
+                    cached_input_tokens=cached_input_tokens, actual_cost=actual,
+                    estimated_input_tokens=estimated_input_tokens,
+                    estimated_cost=(Decimal(str(estimated_cost))
+                                    if estimated_cost is not None else None),
+                    pricing_version=price.version, reservation_id=r.id)
+                s.add(row)
+                s.flush()  # id assigned; unique reservation_id checked here
+                r.status = "settled"
+                r.usage_log_id = row.id
+                r.settled_at = datetime.now(timezone.utc)
+                alerts = self._evaluate_budgets(s, r.project_id, r.user_id)
+                result = self._log_dict(row)
+                s.commit()  # log + settled + alerts: single atomic commit
+        except IntegrityError:
+            # A concurrent settlement won the unique constraint; its log is
+            # the one true record — return it (idempotent retry semantics).
             with self._sessions() as s:
-                r=s.get(BudgetReservation,reservation_id); r.status="reserved"; s.commit()
-            raise
-        with self._sessions() as s:
-            r=s.get(BudgetReservation,reservation_id); r.status="settled"; r.usage_log_id=log["id"]; r.settled_at=datetime.now(timezone.utc); s.commit()
-        log["reservation"]={"id":reservation_id,"status":"settled"}
-        return log
+                log = s.scalar(select(UsageLog).where(
+                    UsageLog.reservation_id == reservation_id))
+                if log is None: raise
+                result = self._log_dict(log)
+                result["reservation"] = {"id": reservation_id, "status": "settled"}
+                return self._finish_log(result, log.actual_cost, estimated_cost)
+        result["alerts_triggered"] = alerts
+        result["reservation"] = {"id": reservation_id, "status": "settled"}
+        return self._finish_log(result, actual, estimated_cost)
 
     def check_budget(self, project_id="default", user_id="default",
                      estimated_cost=None) -> dict:
@@ -226,5 +319,5 @@ class CostTracker:
                     triggered.append({"budget_id": b.id, "scope": b.scope,
                                       "scope_id": b.scope_id, "threshold_pct": t,
                                       "spent_usd": str(spent), "limit_usd": str(b.limit_usd)})
-        s.commit()
+        s.flush()  # caller commits: alerts are atomic with the usage log
         return triggered

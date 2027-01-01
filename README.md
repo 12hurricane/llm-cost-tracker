@@ -30,9 +30,10 @@ Developer / AI agent
 
 Key decisions: **SDK wrapper first** (a proxy adds security/latency/ops
 complexity), **manual pricing** with version history, **soft + hard limits**
-(hard enforced before the request is sent). Every usage log pins the
-`pricing_version` it was calculated with, so price changes never rewrite
-historical reports.
+(hard enforced before the request is sent). Pricing versions are persisted
+in the `pricing_versions` table (append-only, seeded on first use), so manual
+price updates survive restarts. Every usage log pins the `pricing_version`
+it was calculated with, so price changes never rewrite historical reports.
 
 ## Acceptance criteria
 
@@ -91,4 +92,20 @@ The wrapper never sees or stores your provider API key.
 - No auth, multi-tenancy billing, or invoice reconciliation yet.
 
 ## Budget reservations (FR-13) + SRS
-Full spec: [docs/SRS.md](docs/SRS.md). SDK flow is now estimate → **atomic reserve** (spent + active reservations + estimate ≤ hard limit; lock + PostgreSQL row-lock) → provider call → **settle** with actual usage, or **release** on provider failure. Concurrent reservations cannot exceed a hard limit (tested).
+Full spec: [docs/SRS.md](docs/SRS.md). SDK flow is estimate → **atomic reserve** (spent + active reservations + estimate ≤ hard limit; lock + PostgreSQL row-lock) → provider call → **settle** with actual usage, or **release** on provider failure. Concurrent reservations cannot exceed a hard limit (tested).
+
+Accounting-correctness fixes from technical review:
+
+- **Pricing persistence** — versions live in PostgreSQL/SQLite, not memory;
+  `effective_from` is respected (future-dated versions are not current yet).
+- **Reservation pricing pin** — a reservation stores provider/model/
+  `pricing_version` at reserve time; settlement prices actual usage with
+  that exact version even if pricing changes mid-request.
+- **Atomic, idempotent settlement** — usage-log insert, reservation
+  settled and budget alerts commit in one transaction (no intermediate
+  state); re-settling returns the original log, and a unique
+  `usage_logs.reservation_id` constraint prevents duplicate spend.
+  `POST /usage` also accepts an `idempotency_key`.
+- Hard limits are enforced on the reserve/SDK path. Direct `POST /usage`
+  and MCP `log_llm_usage` are usage *ingestion* (recording spend that
+  already happened), not pre-request enforcement.

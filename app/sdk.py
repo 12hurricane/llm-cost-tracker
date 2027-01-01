@@ -45,8 +45,13 @@ class TrackedClient:
         estimate = self.tracker.estimate(self.provider, self.model, prompt=prompt,
                                          expected_output_tokens=expected_output_tokens)
         # Hard limits enforced BEFORE the request is sent.
-        reservation = self.tracker.reserve_budget(self.project_id, self.user_id,
-                                                  estimate["estimated_cost_usd"])
+        # Pin the estimate's pricing version on the reservation, so
+        # settlement prices actual usage with the same version even if
+        # pricing changes while the provider request is in flight.
+        reservation = self.tracker.reserve_budget(
+            self.project_id, self.user_id, estimate["estimated_cost_usd"],
+            provider=self.provider, model=self.model,
+            pricing_version=estimate["pricing_version"])
         try:
             response = provider_call()
             usage = extract_usage(response)

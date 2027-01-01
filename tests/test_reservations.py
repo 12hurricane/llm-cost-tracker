@@ -15,11 +15,13 @@ def test_reserve_blocks_second_and_release_frees():
     assert t.check_budget("p","u")["checks"][0]["reserved_usd"]=="0.80000000"
     t.release_reservation(r["id"]); t.reserve_budget("p","u","0.30")
 
-def test_settle_logs_actual_and_cannot_double_settle():
+def test_settle_logs_actual_and_double_settle_is_idempotent():
     t=tracker("10"); r=t.reserve_budget("p","u","0.01")
     log=t.settle_reservation(r["id"],"groq","llama-3.3-70b-versatile",1000,100)
     assert log["reservation"]["status"]=="settled" and Decimal(log["actual_cost_usd"])>0
-    with pytest.raises(ValueError): t.settle_reservation(r["id"],"groq","llama-3.3-70b-versatile",1,1)
+    again=t.settle_reservation(r["id"],"groq","llama-3.3-70b-versatile",1,1)
+    assert again["id"]==log["id"]  # retry returns original, no duplicate spend
+    assert t.spending("project","p")["requests"]==1
 
 def test_concurrent_reservations_never_exceed_hard_limit():
     t=tracker("1.00"); ok=[]

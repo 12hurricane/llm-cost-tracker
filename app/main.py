@@ -29,6 +29,7 @@ class UsageIn(BaseModel):
     user_id: str = "default"
     estimated_input_tokens: int | None = None
     estimated_cost_usd: str | None = None
+    idempotency_key: str | None = None
 
 
 class PricingIn(BaseModel):
@@ -100,7 +101,8 @@ def log_usage(body: UsageIn):
         body.provider, body.model, body.input_tokens, body.output_tokens,
         cached_input_tokens=body.cached_input_tokens, project_id=body.project_id,
         user_id=body.user_id, estimated_input_tokens=body.estimated_input_tokens,
-        estimated_cost=body.estimated_cost_usd))
+        estimated_cost=body.estimated_cost_usd,
+        idempotency_key=body.idempotency_key))
 
 
 @app.get("/usage")
