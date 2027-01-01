@@ -1,25 +1,67 @@
 """Safety guard for destructive PostgreSQL integration tests.
 
-These tests DROP all tables. They must never run against a real
-database by accident, so before any destructive SQL we require:
+These tests DROP all tables. A test-like database name does not prove
+the server is disposable, so before any destructive SQL we require
+ALL of:
+
 1. Explicit opt-in: ALLOW_DESTRUCTIVE_PG_TESTS=1
-2. A PostgreSQL URL whose database name clearly marks it as a test
-   database (contains 'test' as a separate token, e.g. *_test, test_*,
-   *_testing) and contains no production-like token.
-Unsafe configuration raises before any connection/drop is attempted.
+2. A strict host allowlist: loopback (localhost / 127.0.0.1 / ::1),
+   a local Unix socket under /tmp, or an exact host the operator
+   listed in PG_TEST_ALLOWED_HOSTS (comma-separated, no wildcards).
+   Unknown, private-network and known managed/cloud hosts are
+   rejected by default; known cloud suffixes are rejected even if
+   allowlisted. Query parameters that could override the target
+   (hostaddr, dbname, user, service, options, ...) are rejected.
+3. A clearly test-named database (test token, no production token).
+4. A non-privileged login name, verified again against the live
+   server (verify_connection_safety): the connected role must not
+   be superuser / CREATEDB / CREATEROLE / REPLICATION / BYPASSRLS,
+   must not hold pg_read_all_data / pg_write_all_data, and must not
+   own the database. CI provisions such a least-privilege role in
+   its disposable postgres service container.
+
+Unsafe configuration raises before any DROP is attempted; URL
+validation raises before a connection is even opened.
 """
 import os
 import re
-from urllib.parse import urlparse, unquote
+from urllib.parse import parse_qsl, unquote, urlparse
 
 OPT_IN_ENV = "ALLOW_DESTRUCTIVE_PG_TESTS"
+ALLOWED_HOSTS_ENV = "PG_TEST_ALLOWED_HOSTS"
 _FORBIDDEN = {"prod", "production", "live", "main", "primary", "master",
               "real", "customer", "customers", "billing"}
 _TEST_TOKENS = {"test", "tests", "testing", "testdb", "ci"}
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_PRIVILEGED_USERS = {"postgres", "root", "admin", "administrator",
+                     "superuser", "rdsadmin", "azure_pg_admin",
+                     "cloudsqladmin", "cloudsqlsuperuser", "pgadmin"}
+_CLOUD_SUFFIXES = (".rds.amazonaws.com", ".postgres.database.azure.com",
+                   ".database.azure.com", ".cloudsql.goog", ".neon.tech",
+                   ".supabase.co", ".supabase.com", ".render.com",
+                   ".railway.app", ".herokuapp.com", ".aivencloud.com",
+                   ".elephantsql.com", ".cockroachlabs.cloud")
+_SCHEMES = {"postgresql", "postgresql+psycopg"}
 
 
 class UnsafeTestDatabaseError(RuntimeError):
     pass
+
+
+def _allowed_extra_hosts(environ):
+    raw = environ.get(ALLOWED_HOSTS_ENV, "")
+    hosts = set()
+    for entry in raw.split(","):
+        host = entry.strip().lower()
+        if not host:
+            continue
+        if ("*" in host or "/" in host or ":" in host or "@" in host
+                or " " in host):
+            raise UnsafeTestDatabaseError(
+                f"{ALLOWED_HOSTS_ENV} entry {entry!r} is not an exact "
+                "hostname (wildcards/ports/paths are not allowed).")
+        hosts.add(host)
+    return hosts
 
 
 def validate_test_database_url(url, environ=None):
@@ -32,9 +74,60 @@ def validate_test_database_url(url, environ=None):
     if not url:
         raise UnsafeTestDatabaseError("TEST_DATABASE_URL is not set.")
     parsed = urlparse(url)
-    if not parsed.scheme.startswith("postgres"):
+    if parsed.scheme not in _SCHEMES:
         raise UnsafeTestDatabaseError(
             f"TEST_DATABASE_URL scheme {parsed.scheme!r} is not PostgreSQL.")
+    if parsed.fragment:
+        raise UnsafeTestDatabaseError(
+            "TEST_DATABASE_URL must not have a fragment.")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise UnsafeTestDatabaseError("TEST_DATABASE_URL has an invalid port.")
+    if port is not None and not (1 <= port <= 65535):
+        raise UnsafeTestDatabaseError("TEST_DATABASE_URL has an invalid port.")
+    if "," in parsed.netloc:
+        raise UnsafeTestDatabaseError(
+            "TEST_DATABASE_URL must name exactly one host (no failover list).")
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    socket_dir = None
+    if query:
+        if set(query) != {"host"}:
+            raise UnsafeTestDatabaseError(
+                "TEST_DATABASE_URL query parameters are not allowed "
+                f"(got {sorted(query)}); they can override the target.")
+        socket_dir = query["host"]
+        if not (socket_dir.startswith("/tmp/")
+                or socket_dir == "/var/run/postgresql"):
+            raise UnsafeTestDatabaseError(
+                "Unix-socket test databases must live under /tmp "
+                f"(got {socket_dir!r}).")
+    username = unquote(parsed.username or "").strip()
+    if not username:
+        raise UnsafeTestDatabaseError(
+            "TEST_DATABASE_URL must name an explicit least-privilege user.")
+    if username.lower() in _PRIVILEGED_USERS:
+        raise UnsafeTestDatabaseError(
+            f"Refusing destructive tests as privileged user {username!r}; "
+            "provision a least-privilege test role (see README/CI).")
+    host = (parsed.hostname or "").lower()
+    if socket_dir:
+        if host:
+            raise UnsafeTestDatabaseError(
+                "TEST_DATABASE_URL must not mix a TCP host and a socket host.")
+    elif host in _LOOPBACK_HOSTS:
+        pass
+    elif host and any(host == s[1:] or host.endswith(s)
+                      for s in _CLOUD_SUFFIXES):
+        raise UnsafeTestDatabaseError(
+            f"Refusing destructive tests on cloud/managed host {host!r}.")
+    elif host and host in _allowed_extra_hosts(environ):
+        pass
+    else:
+        raise UnsafeTestDatabaseError(
+            f"Refusing destructive tests on host {host or '(none)'!r}: "
+            "only loopback, a /tmp Unix socket, or an exact host in "
+            f"{ALLOWED_HOSTS_ENV} is allowed.")
     db = unquote(parsed.path.lstrip("/")).strip()
     if not db or "/" in db:
         raise UnsafeTestDatabaseError(
@@ -44,9 +137,67 @@ def validate_test_database_url(url, environ=None):
     if bad:
         raise UnsafeTestDatabaseError(
             f"Refusing destructive tests on production-like database "
-            f"{db!r} (token {sorted(bad)[0]!r}). Use a disposable *_test database.")
+            f"{db!r} (token {sorted(bad)[0]!r}). "
+            "Use a disposable *_test database.")
     if not _TEST_TOKENS.intersection(tokens):
         raise UnsafeTestDatabaseError(
             f"Refusing destructive tests on database {db!r}: name must "
-            f"clearly mark it as a test database (e.g. llm_cost_tracker_test).")
+            "clearly mark it as a test database "
+            "(e.g. llm_cost_tracker_test).")
     return db
+
+
+_VERIFY_SQL = """
+SELECT current_database(), current_user,
+       r.rolsuper, r.rolcreatedb, r.rolcreaterole,
+       r.rolreplication, r.rolbypassrls,
+       pg_has_role(current_user, 'pg_write_all_data', 'MEMBER'),
+       pg_has_role(current_user, 'pg_read_all_data', 'MEMBER'),
+       (SELECT pg_get_userbyid(datdba) = current_user
+          FROM pg_database WHERE datname = current_database())
+  FROM pg_roles r WHERE r.rolname = current_user
+"""
+
+
+def verify_connection_safety(connection, expected_db):
+    """Check the live role is least-privilege; raise before any DROP."""
+    from sqlalchemy import text
+    row = connection.execute(text(_VERIFY_SQL)).fetchone()
+    if row is None:
+        raise UnsafeTestDatabaseError(
+            "Could not verify test role privileges.")
+    (db, user, superuser, createdb, createrole, replication,
+     bypassrls, write_all, read_all, owns_db) = row
+    if db != expected_db:
+        raise UnsafeTestDatabaseError(
+            f"Connected database {db!r} != validated {expected_db!r}; "
+            "refusing destructive tests.")
+    problems = [name for name, flag in (
+        ("superuser", superuser), ("CREATEDB", createdb),
+        ("CREATEROLE", createrole), ("REPLICATION", replication),
+        ("BYPASSRLS", bypassrls), ("pg_write_all_data", write_all),
+        ("pg_read_all_data", read_all), ("database owner", owns_db),
+    ) if flag]
+    if problems:
+        raise UnsafeTestDatabaseError(
+            f"Test role {user!r} is not least-privilege "
+            f"({', '.join(problems)}); provision a restricted test "
+            "role in a disposable instance (see README/CI).")
+    return db, user
+
+
+def verified_engine(url, create_engine_fn, environ=None):
+    """Validate URL, connect, verify privileges; return the engine.
+
+    Raises before creating an engine for unsafe URLs, and before
+    returning (so before any DROP) for privileged live roles.
+    """
+    db = validate_test_database_url(url, environ=environ)
+    engine = create_engine_fn(url)
+    try:
+        with engine.connect() as conn:
+            verify_connection_safety(conn, db)
+    except Exception:
+        engine.dispose()
+        raise
+    return engine
