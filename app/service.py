@@ -284,6 +284,108 @@ class CostTracker:
             return {"id": r.id, "status": r.status,
                     "amount_usd": str(r.amount_usd), "reason": reason}
 
+    # ---- stale reservation recovery (never auto-release) -----------------
+    @staticmethod
+    def _reservation_dict(r, now=None) -> dict:
+        created = r.created_at
+        age = None
+        if created is not None:
+            ref = now or datetime.now(timezone.utc)
+            c = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+            age = max(0.0, (ref - c).total_seconds())
+        return {"id": r.id, "project_id": r.project_id, "user_id": r.user_id,
+                "amount_usd": str(r.amount_usd), "status": r.status,
+                "provider": r.provider, "model": r.model,
+                "pricing_version": r.pricing_version,
+                "created_at": created.isoformat() if created else None,
+                "age_seconds": age}
+
+    def list_stale_reservations(self, older_than_seconds=3600, limit=100,
+                                now=None) -> list:
+        """Unresolved holds (reserved / reconciliation_required) older
+        than the threshold: e.g. a crash after reserving, or provider
+        success with unknown usage. Listing never changes state."""
+        if (not isinstance(older_than_seconds, (int, float))
+                or isinstance(older_than_seconds, bool)
+                or older_than_seconds < 0):
+            raise ValueError("older_than_seconds must be non-negative")
+        ref = now or datetime.now(timezone.utc)
+        from datetime import timedelta
+        cutoff = ref - timedelta(seconds=older_than_seconds)
+        with self._sessions() as s:
+            rows = list(s.scalars(select(BudgetReservation).where(
+                BudgetReservation.status.in_(
+                    ("reserved", "reconciliation_required")),
+                BudgetReservation.created_at <= cutoff)
+                .order_by(BudgetReservation.created_at).limit(limit)))
+            return [self._reservation_dict(r, ref) for r in rows]
+
+    def flag_stale_reservations(self, older_than_seconds=3600, now=None) -> dict:
+        """Recovery sweep: stale `reserved` holds become
+        `reconciliation_required` so an operator reconciles them.
+        NEVER auto-releases: the provider may already have billed, so
+        freeing the hold would falsely restore budget."""
+        stale = self.list_stale_reservations(older_than_seconds, now=now)
+        flagged = []
+        for item in stale:
+            if item["status"] == "reserved":
+                self.mark_reconciliation_required(
+                    item["id"], reason="stale reservation flagged by recovery sweep")
+                item = {**item, "status": "reconciliation_required"}
+                flagged.append(item["id"])
+        return {"flagged_ids": flagged,
+                "stale": [self._get_reservation(i["id"], now) for i in stale],
+                "auto_released": 0}
+
+    def _get_reservation(self, reservation_id, now=None) -> dict:
+        with self._sessions() as s:
+            r = s.get(BudgetReservation, reservation_id)
+            if r is None:
+                raise ValueError("reservation not found")
+            return self._reservation_dict(r, now)
+
+    def reconcile_reservation(self, reservation_id, action, provider=None,
+                              model=None, input_tokens=None,
+                              output_tokens=None, cached_input_tokens=0,
+                              reason="", confirm_not_billed=False) -> dict:
+        """Operator reconciliation of an unresolved hold.
+
+        - action="settle": real provider usage is now known (required);
+          settles at the pinned pricing version.
+        - action="mark_reconciliation_required": retain the hold.
+        - action="release_confirmed_not_billed": manual release ONLY
+          with confirm_not_billed=True and a reason (operator verified
+          with the provider that nothing was charged). There is no
+          automatic/time-based release path.
+        """
+        if action == "settle":
+            if provider is None or model is None or input_tokens is None \
+                    or output_tokens is None:
+                raise ValueError(
+                    "settle requires provider, model, input_tokens, output_tokens")
+            return self.settle_reservation(
+                reservation_id, provider, model, input_tokens, output_tokens,
+                cached_input_tokens=cached_input_tokens)
+        if action == "mark_reconciliation_required":
+            return self.mark_reconciliation_required(reservation_id, reason)
+        if action == "release_confirmed_not_billed":
+            if confirm_not_billed is not True or not str(reason).strip():
+                raise ValueError(
+                    "manual release requires confirm_not_billed=True and a "
+                    "reason: verify with the provider that nothing was billed")
+            with self._reserve_lock, self._sessions() as s:
+                r = s.scalar(select(BudgetReservation).where(
+                    BudgetReservation.id == reservation_id).with_for_update())
+                if r is None:
+                    raise ValueError("reservation not found")
+                if r.status in ("reserved", "reconciliation_required"):
+                    r.status = "released"; s.commit()
+                elif r.status != "released":
+                    raise ValueError(f"reservation already {r.status}")
+                return {"id": r.id, "status": r.status,
+                        "amount_usd": str(r.amount_usd), "reason": reason}
+        raise ValueError(f"unknown reconcile action: {action!r}")
+
     def settle_reservation(self, reservation_id, provider, model, input_tokens,
                            output_tokens, cached_input_tokens=0,
                            estimated_input_tokens=None, estimated_cost=None) -> dict:

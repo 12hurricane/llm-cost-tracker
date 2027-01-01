@@ -89,7 +89,9 @@ The wrapper never sees or stores your provider API key.
   estimates are labelled, actual usage is the source of truth.
 - Pricing is manual config (no automatic provider price sync yet).
 - Alerts are recorded in the DB/API response; no email/Slack delivery yet.
-- No auth, multi-tenancy billing, or invoice reconciliation yet.
+- API-key auth (user/admin, admin-only pricing/budgets/recovery) when
+  `LLM_COST_TRACKER_API_KEY` / `LLM_COST_TRACKER_ADMIN_API_KEY` are set;
+  no per-project ownership or multi-tenancy billing yet.
 
 ## Budget reservations (FR-13) + SRS
 Full spec: [docs/SRS.md](docs/SRS.md). SDK flow is estimate → **atomic reserve** (spent + active reservations + estimate ≤ hard limit; lock + PostgreSQL row-lock) → provider call → **settle** with actual usage, or **release** on provider failure. Concurrent reservations cannot exceed a hard limit (tested).
@@ -133,4 +135,24 @@ Accounting-correctness fixes from technical review:
   non-finite values).
 - Honest limit: a hard limit caps *reserved/estimated* spend pre-request;
   actual output can exceed the estimate, so reserve with a conservative
-  `expected_output_tokens`. No auth yet — do not expose publicly.
+  `expected_output_tokens`.
+
+## v0.3.0 — auth + stale reservation recovery
+
+- **API-key auth**: set `LLM_COST_TRACKER_API_KEY` (user) and/or
+  `LLM_COST_TRACKER_ADMIN_API_KEY` (admin); send `X-API-Key`. Pricing
+  updates (`POST /pricing`), budget creation and reservation recovery
+  require the **admin** key (403 for user keys, 401 for missing/invalid);
+  other endpoints accept either; `/health` is open. Constant-time key
+  comparison; keys come from the environment, never stored. With neither
+  variable set auth is disabled (local/demo only).
+- **Stale reservation recovery**: `GET /reservations/stale` (admin) lists
+  unresolved holds older than a threshold; `POST
+  /reservations/recovery/sweep` flags stale `reserved` holds as
+  `reconciliation_required`. It **never auto-releases** — the provider may
+  already have billed, so the hold keeps counting against budgets until
+  an operator reconciles it via `POST /reservations/{id}/reconcile`:
+  `settle` with real usage, or `release_confirmed_not_billed` only with
+  explicit confirmation + reason.
+- Honest limit: keys are shared per role, not per project/user ownership;
+  MCP server is a local stdio tool and is not behind this auth.
