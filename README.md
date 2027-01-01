@@ -903,6 +903,17 @@ and `CREATE`/`USAGE` on `public`), and the tests connect only as
 that role. Locally, provision the same role in a disposable
 instance before running `-m postgres`.
 
+Owner-role membership is also proven live, not just simulated:
+`test_pg_live_owner_role_membership_rejected` uses
+`PG_TEST_BOOTSTRAP_URL` (CI: the disposable container's bootstrap
+superuser, enforced to the same endpoint/database as
+`TEST_DATABASE_URL`) only to create a fixed owner role, a member
+login and a second `*_test` database, shows the member can
+`SET ROLE` to the owner and create objects, then asserts the guard
+rejects that login before any DROP and cleans up. With
+`POSTGRES_TESTS_REQUIRED=1` a missing bootstrap URL fails loudly
+instead of skipping.
+
 The `pg` fixture disposes every engine pool it creates (idle pools
 of earlier trackers on each new tracker, and all of them at
 teardown): each undisposed engine retains ~2 idle connections, and

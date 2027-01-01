@@ -1422,3 +1422,125 @@ def test_pg_audit_hash_chain_concurrent_and_tamper(pg):
     out = apikeys.verify_audit_chain(sessions)
     assert out["valid"] is False and "head" in out["error"]
     sessions.kw["bind"].dispose()
+
+
+def test_pg_live_owner_role_membership_rejected():
+    """Live proof (not a simulated row): a login that is merely a
+    MEMBER of the database-owner role — not the owner itself — can
+    SET ROLE to the owner, so the guard must reject it before DROP.
+
+    The least-privilege test role cannot create roles/databases, so
+    provisioning uses PG_TEST_BOOTSTRAP_URL (CI: the disposable
+    service container's bootstrap superuser, same endpoint and
+    database as TEST_DATABASE_URL — enforced below). It is used
+    only to create/drop the fixed *_test roles/database here.
+    """
+    from urllib.parse import quote, urlparse, urlunparse
+
+    from pg_test_safety import UnsafeTestDatabaseError
+
+    bootstrap = os.getenv("PG_TEST_BOOTSTRAP_URL", "")
+    if not bootstrap:
+        if os.getenv("POSTGRES_TESTS_REQUIRED") == "1":
+            raise AssertionError(
+                "POSTGRES_TESTS_REQUIRED=1 but PG_TEST_BOOTSTRAP_URL "
+                "is not set; the live owner-membership test must not "
+                "silently skip in CI")
+        pytest.skip("PG_TEST_BOOTSTRAP_URL not set")
+
+    # Tie the bootstrap connection to the already-validated
+    # disposable target: same host/socket, port and database.
+    expected_db = validate_test_database_url(URL)
+    test_p, boot_p = urlparse(URL), urlparse(bootstrap)
+    assert boot_p.scheme in ("postgresql", "postgresql+psycopg")
+    assert (boot_p.hostname or "") == (test_p.hostname or "")
+    assert boot_p.port == test_p.port
+    assert boot_p.query == test_p.query
+    assert boot_p.path.lstrip("/") == expected_db
+
+    owner, member = "lct_owner_role_test", "lct_owner_member_test"
+    member_db = "llm_cost_tracker_owner_test"
+    member_pw = "ci-owner-member-only"  # CI/test-only dummy
+
+    def with_target(url, user=None, password=None, db=None):
+        p = urlparse(url)
+        host = p.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = host + (f":{p.port}" if p.port else "")
+        if user:
+            netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{netloc}"
+        elif p.username:  # keep bootstrap/socket userinfo as given
+            netloc = f"{quote(p.username, safe='')}:{quote(p.password or '', safe='')}@{netloc}"
+        return urlunparse(("postgresql+psycopg", netloc,
+                           "/" + (db or p.path.lstrip("/")),
+                           "", p.query, ""))
+
+    boot = create_engine(with_target(bootstrap),
+                         isolation_level="AUTOCOMMIT")
+    try:
+        with boot.connect() as c:
+            for stmt in (
+                    f'DROP DATABASE IF EXISTS "{member_db}" WITH (FORCE)',
+                    f'DROP ROLE IF EXISTS "{member}"',
+                    f'DROP ROLE IF EXISTS "{owner}"',
+                    f'CREATE ROLE "{owner}" NOLOGIN',
+                    f'CREATE ROLE "{member}" LOGIN PASSWORD '
+                    f"'{member_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                    "NOREPLICATION NOBYPASSRLS",
+                    f'GRANT "{owner}" TO "{member}"',
+                    f'CREATE DATABASE "{member_db}" OWNER "{owner}"',
+                    f'GRANT CONNECT ON DATABASE "{member_db}" '
+                    f'TO "{member}"'):
+                c.execute(text(stmt))
+
+        member_url = with_target(URL, member, member_pw, member_db)
+        # Prove the semantics on the live server: member, not owner,
+        # yet SET ROLE to the owner succeeds and can create objects.
+        eng = create_engine(member_url)
+        try:
+            with eng.begin() as c:
+                row = c.execute(text(
+                    "SELECT current_user, "
+                    "(SELECT rolname FROM pg_roles WHERE oid = "
+                    " (SELECT datdba FROM pg_database "
+                    "  WHERE datname = current_database())), "
+                    "pg_has_role(current_user, "
+                    " (SELECT datdba FROM pg_database "
+                    "  WHERE datname = current_database()), 'MEMBER')"
+                )).fetchone()
+                assert row == (member, owner, True), row
+                c.execute(text(f'SET ROLE "{owner}"'))
+                c.execute(text(
+                    "CREATE TABLE public.owner_membership_probe "
+                    "(id INTEGER)"))
+                c.execute(text(
+                    "INSERT INTO public.owner_membership_probe "
+                    "VALUES (1)"))
+                c.execute(text("RESET ROLE"))
+        finally:
+            eng.dispose()
+
+        # Positive control: the ordinary least-privilege role passes.
+        verified_engine(URL, create_engine).dispose()
+        # The member login is rejected before any DROP...
+        with pytest.raises(UnsafeTestDatabaseError,
+                           match="member of owner role"):
+            verified_engine(member_url, create_engine)
+        # ...and the probe table the member created as owner survives.
+        probe = create_engine(with_target(bootstrap, db=member_db))
+        try:
+            with probe.connect() as c:
+                assert c.execute(text(
+                    "SELECT count(*) FROM "
+                    "public.owner_membership_probe")).scalar() == 1
+        finally:
+            probe.dispose()
+    finally:
+        with boot.connect() as c:
+            for stmt in (
+                    f'DROP DATABASE IF EXISTS "{member_db}" WITH (FORCE)',
+                    f'DROP ROLE IF EXISTS "{member}"',
+                    f'DROP ROLE IF EXISTS "{owner}"'):
+                c.execute(text(stmt))
+        boot.dispose()
