@@ -95,6 +95,55 @@ def test_cloud_host_rejected_even_if_allowlisted():
             environ=env)
 
 
+@pytest.mark.parametrize("url", [
+    # duplicate query parameters: same value, conflicting values,
+    # and case variants must all fail before dict conversion
+    "postgresql+psycopg://lct_test@/app_test"
+    "?host=/tmp/a&host=/tmp/a",
+    "postgresql+psycopg://lct_test@/app_test"
+    "?host=/tmp/a&host=/tmp/b",
+    "postgresql+psycopg://lct_test@/app_test"
+    "?host=/tmp/a&HOST=/tmp/b",
+    "postgresql://lct_test:p@localhost/app_test"
+    "?host=/tmp/a&host=/etc",
+    # trailing-dot cloud hostnames are the same host
+    "postgresql://lct_test:p@db.x.rds.amazonaws.com./app_test",
+    "postgresql://lct_test:p@ep-x.neon.tech./app_test",
+    "postgresql://lct_test:p@DB.X.RDS.AMAZONAWS.COM./app_test",
+    # malformed hostnames
+    "postgresql://lct_test:p@localhost../app_test",
+    "postgresql://lct_test:p@.localhost/app_test",
+])
+def test_duplicate_params_and_trailing_dot_cloud_rejected(url):
+    with pytest.raises(UnsafeTestDatabaseError):
+        validate_test_database_url(url, environ=OK)
+
+
+def test_trailing_dot_cloud_rejected_even_if_allowlisted():
+    for allow in ("db.x.rds.amazonaws.com",
+                  "db.x.rds.amazonaws.com."):
+        env = dict(OK, PG_TEST_ALLOWED_HOSTS=allow)
+        with pytest.raises(UnsafeTestDatabaseError, match="cloud"):
+            validate_test_database_url(
+                "postgresql://lct_test:p@db.x.rds.amazonaws.com."
+                "/app_test", environ=env)
+
+
+def test_trailing_dot_canonicalised_for_loopback_and_allowlist():
+    assert validate_test_database_url(
+        "postgresql://lct_test:p@localhost./app_test",
+        environ=OK) == "app_test"
+    # Allowlist entry and URL host match in either dotted form.
+    for allow, host in (("pg-disposable.internal",
+                         "pg-disposable.internal."),
+                        ("pg-disposable.internal.",
+                         "pg-disposable.internal")):
+        env = dict(OK, PG_TEST_ALLOWED_HOSTS=allow)
+        assert validate_test_database_url(
+            f"postgresql://lct_test:p@{host}/app_test",
+            environ=env) == "app_test"
+
+
 class _FakeResult:
     def __init__(self, row):
         self._row = row
@@ -155,7 +204,28 @@ def test_verify_connection_safety_rejects_wrong_database():
         verify_connection_safety(_FakeConn(_SAFE_ROW), "other_test")
 
 
-def test_no_engine_created_after_url_validation_failure():
+def test_verify_sql_checks_owner_role_membership_not_just_owner():
+    # Membership in the owner role allows SET ROLE to the owner
+    # (verified on real PostgreSQL), so the live check must use
+    # pg_has_role(..., datdba, 'MEMBER'), which also covers being
+    # the owner directly. A datdba = current_user check misses it.
+    conn = _FakeConn(_SAFE_ROW)
+    verify_connection_safety(conn, "app_test")
+    sql = conn.statements[0]
+    assert "pg_has_role(current_user, datdba, 'MEMBER')" in sql
+    row = list(_SAFE_ROW)
+    row[9] = True  # member of owner role, not the owner itself
+    with pytest.raises(UnsafeTestDatabaseError,
+                       match="member of owner role"):
+        verify_connection_safety(_FakeConn(tuple(row)), "app_test")
+
+
+@pytest.mark.parametrize("url", [
+    "postgresql://lct_test:p@db.example.com/app_test",
+    "postgresql+psycopg://lct_test@/app_test?host=/tmp/a&host=/tmp/b",
+    "postgresql://lct_test:p@db.x.rds.amazonaws.com./app_test",
+])
+def test_no_engine_created_after_url_validation_failure(url):
     calls = []
 
     def factory(url):
@@ -163,9 +233,7 @@ def test_no_engine_created_after_url_validation_failure():
         return _FakeEngine(_SAFE_ROW)
 
     with pytest.raises(UnsafeTestDatabaseError):
-        verified_engine(
-            "postgresql://lct_test:p@db.example.com/app_test",
-            factory, environ=OK)
+        verified_engine(url, factory, environ=OK)
     assert calls == []  # no connection, so no destructive SQL possible
 
 

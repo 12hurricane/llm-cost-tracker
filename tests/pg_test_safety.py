@@ -10,14 +10,21 @@ ALL of:
    listed in PG_TEST_ALLOWED_HOSTS (comma-separated, no wildcards).
    Unknown, private-network and known managed/cloud hosts are
    rejected by default; known cloud suffixes are rejected even if
-   allowlisted. Query parameters that could override the target
-   (hostaddr, dbname, user, service, options, ...) are rejected.
+   allowlisted. Hostnames are canonicalised (lowercase, one
+   trailing DNS dot stripped) before every comparison, so
+   "db.x.rds.amazonaws.com." cannot evade the cloud check.
+   Query parameters that could override the target
+   (hostaddr, dbname, user, service, options, ...) are rejected,
+   as are duplicate query parameters (which different parsers
+   could resolve differently).
 3. A clearly test-named database (test token, no production token).
 4. A non-privileged login name, verified again against the live
    server (verify_connection_safety): the connected role must not
    be superuser / CREATEDB / CREATEROLE / REPLICATION / BYPASSRLS,
    must not hold pg_read_all_data / pg_write_all_data, and must not
-   own the database. CI provisions such a least-privilege role in
+   own the database or be a member of the database-owner role
+   (membership alone allows SET ROLE to the owner, verified
+   against real PostgreSQL). CI provisions such a least-privilege role in
    its disposable postgres service container.
 
 Unsafe configuration raises before any DROP is attempted; URL
@@ -48,6 +55,27 @@ class UnsafeTestDatabaseError(RuntimeError):
     pass
 
 
+def _canonical_host(host):
+    """Canonical DNS form: lowercase, one trailing dot stripped.
+
+    "example.com." and "example.com" are the same host; comparing
+    uncanonicalised forms would let a trailing dot evade the
+    cloud-suffix check or miss an exact allowlist entry. Malformed
+    names (empty labels, repeated trailing dots) are rejected.
+    IP literals (containing ":") pass through lowercased.
+    """
+    host = (host or "").strip().lower()
+    if ":" in host:
+        return host
+    if host.endswith("."):
+        host = host[:-1]
+    if host and (host.startswith(".") or host.endswith(".")
+                 or ".." in host):
+        raise UnsafeTestDatabaseError(
+            f"Malformed hostname {host!r} in test database URL.")
+    return host
+
+
 def _allowed_extra_hosts(environ):
     raw = environ.get(ALLOWED_HOSTS_ENV, "")
     hosts = set()
@@ -60,7 +88,7 @@ def _allowed_extra_hosts(environ):
             raise UnsafeTestDatabaseError(
                 f"{ALLOWED_HOSTS_ENV} entry {entry!r} is not an exact "
                 "hostname (wildcards/ports/paths are not allowed).")
-        hosts.add(host)
+        hosts.add(_canonical_host(host))
     return hosts
 
 
@@ -89,7 +117,14 @@ def validate_test_database_url(url, environ=None):
     if "," in parsed.netloc:
         raise UnsafeTestDatabaseError(
             "TEST_DATABASE_URL must name exactly one host (no failover list).")
-    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    keys = [k.lower() for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise UnsafeTestDatabaseError(
+            "TEST_DATABASE_URL must not repeat query parameters "
+            f"(got {sorted(keys)}); parsers disagree on which "
+            "value wins, so the target would be ambiguous.")
+    query = dict(pairs)
     socket_dir = None
     if query:
         if set(query) != {"host"}:
@@ -110,7 +145,7 @@ def validate_test_database_url(url, environ=None):
         raise UnsafeTestDatabaseError(
             f"Refusing destructive tests as privileged user {username!r}; "
             "provision a least-privilege test role (see README/CI).")
-    host = (parsed.hostname or "").lower()
+    host = _canonical_host(parsed.hostname or "")
     if socket_dir:
         if host:
             raise UnsafeTestDatabaseError(
@@ -153,7 +188,7 @@ SELECT current_database(), current_user,
        r.rolreplication, r.rolbypassrls,
        pg_has_role(current_user, 'pg_write_all_data', 'MEMBER'),
        pg_has_role(current_user, 'pg_read_all_data', 'MEMBER'),
-       (SELECT pg_get_userbyid(datdba) = current_user
+       (SELECT pg_has_role(current_user, datdba, 'MEMBER')
           FROM pg_database WHERE datname = current_database())
   FROM pg_roles r WHERE r.rolname = current_user
 """
@@ -176,7 +211,8 @@ def verify_connection_safety(connection, expected_db):
         ("superuser", superuser), ("CREATEDB", createdb),
         ("CREATEROLE", createrole), ("REPLICATION", replication),
         ("BYPASSRLS", bypassrls), ("pg_write_all_data", write_all),
-        ("pg_read_all_data", read_all), ("database owner", owns_db),
+        ("pg_read_all_data", read_all),
+        ("database owner/member of owner role", owns_db),
     ) if flag]
     if problems:
         raise UnsafeTestDatabaseError(

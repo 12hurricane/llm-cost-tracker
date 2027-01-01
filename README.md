@@ -881,13 +881,17 @@ test-like database name alone does not prove a server is disposable.
    retarget the connection (`hostaddr`, `dbname`, `user`,
    `service`, `options`, ...) and multi-host failover lists are
    rejected, so a misleading URL cannot smuggle in another target.
+   Hostnames are canonicalised (lowercase, trailing DNS dot
+   stripped) before cloud/allowlist comparisons, and duplicate
+   query parameters are rejected outright.
 3. A clearly test-named database with no production-like token.
 4. A least-privilege login: privileged names (`postgres`, `admin`,
    `rdsadmin`, ...) are rejected in the URL, and the live role is
    verified before the first DROP — not superuser, `CREATEDB`,
    `CREATEROLE`, `REPLICATION` or `BYPASSRLS`, no
    `pg_read_all_data`/`pg_write_all_data`, and not the database
-   owner. URL validation fails before a connection is opened, so
+   owner or a member of the owner role (membership alone allows
+   `SET ROLE` to the owner). URL validation fails before a connection is opened, so
    no destructive SQL can execute after a validation failure
    (covered by regression tests with malicious/misleading URLs).
 
