@@ -690,8 +690,15 @@ implementation, then regression tests.
 Audit identity validation: detail `rotated_to`/`rotated_from` values must be
 exactly the generated public key-id format (16 lowercase hex chars);
 arbitrary strings are rejected. Principal, tenant, project and actor ids
-must match a safe identifier format (letters/digits/`._@+-`, max 128 chars),
-enforced for database keys, environment principals and legacy keys, so
-header-shaped values (e.g. `Authorization: Basic ...`) cannot enter the
-audit trail. Pre-validation stored values that fail today's format are
-withheld on read, never returned.
+must match a safe identifier policy (letters/digits/`._@+-`, max 64 chars),
+enforced for database keys, environment principals, legacy keys and
+REST/MCP project/user/tenant arguments. A character allowlist alone cannot
+stop a raw URL-safe secret component, so the policy also rejects embedded
+credential markers (`lct_`, bearer, authorization), embedded 32+ hex runs
+(hash material), and long opaque high-entropy token-shaped values, while
+word-like ids, emails, UUIDs and long hyphenated names stay valid.
+Header-shaped values (e.g. `Authorization: Basic ...`) cannot enter the
+audit trail, and pre-policy stored values that fail today's policy are
+withheld on read, never returned or copied into new events. This is a
+bounded identifier policy, not generic secret detection: a short
+low-entropy secret is indistinguishable from an identifier.

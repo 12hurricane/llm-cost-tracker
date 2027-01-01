@@ -20,7 +20,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .pricing import UnknownModelError
-from .auth import AuthConfigError, configured, principal_for_key, validate_auth_config
+from .auth import (AuthConfigError, configured, principal_for_key,
+                   valid_identity, validate_auth_config)
 from .service import BudgetExceededError, CostTracker
 from . import apikeys as _apikeys
 from . import ratelimit as _ratelimit
@@ -133,7 +134,7 @@ def _norm(value):
 
 def _check_project(principal, project_id):
     project_id = _norm(project_id)  # " * " is "*", never a project name
-    if not principal.can_project(project_id):
+    if not valid_identity(project_id) or not principal.can_project(project_id):
         raise HTTPException(403, "principal is not a member of this project")
     return project_id
 
@@ -144,6 +145,8 @@ def _tenant(principal, requested=None):
     tenants) for reads / "default" for writes (handled by caller)."""
     requested = _norm(requested)
     if principal.role == "admin":
+        if requested and not valid_identity(requested, allow_wildcard=True):
+            raise HTTPException(403, "principal cannot access another tenant")
         return requested or None
     if requested and not principal.can_tenant(requested):
         raise HTTPException(403, "principal cannot access another tenant")
@@ -151,7 +154,7 @@ def _tenant(principal, requested=None):
 
 def _check_user(principal, user_id):
     user_id = _norm(user_id)
-    if not principal.can_user(user_id):
+    if not valid_identity(user_id) or not principal.can_user(user_id):
         raise HTTPException(403, "principal cannot access another user")
     return user_id
 
@@ -303,6 +306,9 @@ def user_spending(user_id: str, tenant_id: str | None = None,
 
 @app.post("/budgets", status_code=201, dependencies=[Depends(require_admin)])
 def set_budget(body: BudgetIn):
+    if not valid_identity(_norm(body.scope_id)) or \
+            not valid_identity(_norm(body.tenant_id)):
+        raise HTTPException(400, "scope_id and tenant_id must be safe identifiers")
     return _guard(lambda: tracker.set_budget(body.scope, _norm(body.scope_id),
                                              body.limit_usd, body.period,
                                              body.hard_limit,

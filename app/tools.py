@@ -13,7 +13,8 @@ Local stdio transport only; do not expose over a network.
 import os
 
 from . import apikeys
-from .auth import AuthConfigError, configured, principal_for_key, validate_auth_config
+from .auth import (AuthConfigError, configured, principal_for_key,
+                   valid_identity, validate_auth_config)
 from .service import CostTracker
 
 _tracker = None
@@ -62,6 +63,8 @@ def _tenant(principal, tenant_id, *, for_write=False):
     if principal.role == "admin":
         if supplied in (None, "", "*"):
             return "default" if for_write else None  # None = all tenants
+        if not valid_identity(supplied):
+            raise McpAuthError("tenant access denied")
         return supplied
     if supplied not in (None, "") and not principal.can_tenant(supplied):
         raise McpAuthError("tenant access denied")
@@ -69,9 +72,13 @@ def _tenant(principal, tenant_id, *, for_write=False):
 
 
 def _check(principal, project_id=None, user_id=None):
-    if project_id is not None and not principal.can_project(project_id):
+    if project_id is not None and (not valid_identity(
+            project_id.strip() if isinstance(project_id, str) else project_id)
+            or not principal.can_project(project_id)):
         raise McpAuthError("project access denied")
-    if user_id is not None and not principal.can_user(user_id):
+    if user_id is not None and (not valid_identity(
+            user_id.strip() if isinstance(user_id, str) else user_id)
+            or not principal.can_user(user_id)):
         raise McpAuthError("user access denied")
 
 

@@ -48,13 +48,13 @@ def _validate(tenant_id, principal_id, role, projects, expires_at):
     # such as "Authorization: Basic ..." can never be persisted.
     if not valid_identity(tenant_id, allow_wildcard=True):
         raise ValueError("tenant_id must be a safe identifier "
-                         "(letters/digits/._@+-, max 128 chars)")
+                         "(letters/digits/._@+-, max 64 chars)")
     if not valid_identity(principal_id):
         raise ValueError("principal_id must be a safe identifier "
-                         "(letters/digits/._@+-, max 128 chars)")
+                         "(letters/digits/._@+-, max 64 chars)")
     if any(not valid_identity(x, allow_wildcard=True) for x in projects):
         raise ValueError("projects must be safe identifiers "
-                         "(letters/digits/._@+-, max 128 chars)")
+                         "(letters/digits/._@+-, max 64 chars)")
     if role == "user":
         if tenant_id == "*":
             raise ValueError("user keys cannot have wildcard tenant '*'")

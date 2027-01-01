@@ -57,20 +57,46 @@ def _hash(key): return hashlib.sha256(key.encode()).hexdigest()
 
 # Safe identity format for principal/tenant/project ids. These values
 # are stored verbatim in audit rows and returned by admin endpoints,
-# so they must never be able to carry a credential or header value:
-# no spaces, colons, slashes or other header/payload punctuation, no
-# lct_ credential prefix, and no 64-hex hash-shaped value. A single
-# "*" is allowed only where the caller explicitly permits wildcard
-# (admin scope); it is never a valid named identity.
-IDENTITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")
+# so they must never be able to carry a credential or header value.
+# A character allowlist alone is NOT enough: a raw URL-safe secret
+# (secrets.token_urlsafe(32) = 43 chars of [A-Za-z0-9_-]) passes it.
+# Policy, therefore: max 64 chars; no spaces/colons/slashes or other
+# header punctuation; no embedded credential markers (lct_, bearer,
+# authorization) anywhere in the value; no 32+ hex run (hash/key
+# material embedded in a longer string); and no long opaque
+# high-entropy value (token-shaped: >=24 chars, many distinct chars,
+# mixed character classes, few vowels — unlike word-like ids, emails,
+# UUIDs or long hyphenated names, which stay valid). This is a
+# bounded identifier policy, not generic secret detection: a short
+# low-entropy secret is indistinguishable from an identifier.
+# A single "*" is allowed only where the caller explicitly permits
+# wildcard (admin scope); it is never a valid named identity.
+IDENTITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$")
+def _token_shaped(v):
+    low = v.lower()
+    if "lct_" in low or "bearer" in low or "authorization" in low:
+        return True
+    if re.search(r"[0-9a-f]{32,}", low):
+        return True
+    if len(v) < 24:
+        return False
+    letters = [c for c in v if c.isalpha()]
+    vowels = (sum(c.lower() in "aeiou" for c in letters) / len(letters)
+              if letters else 0)
+    classes = sum(bool(re.search(p, v)) for p in
+                  (r"[a-z]", r"[A-Z]", r"[0-9]"))
+    distinct = len(set(v))
+    if classes >= 3 and distinct >= 16 and vowels < 0.30:
+        return True
+    # Long opaque value even without mixed case (e.g. lower+digit).
+    return len(v) >= 32 and distinct >= 20 and vowels < 0.25
 def valid_identity(value, allow_wildcard=False):
     if not isinstance(value, str):
         return False
     v = value.strip()
     if allow_wildcard and v == "*":
         return True
-    return bool(IDENTITY_RE.match(v)) and not v.lower().startswith("lct_") \
-        and not re.fullmatch(r"[0-9a-fA-F]{64}", v)
+    return bool(IDENTITY_RE.match(v)) and not _token_shaped(v)
 
 class AuthConfigError(ValueError):
     """Invalid principal configuration; fail closed, never grant access."""
@@ -101,7 +127,7 @@ def _principals_cached(raw):
         pid = pid.strip()  # normalise BEFORE duplicate/wildcard checks
         if not valid_identity(pid):
             raise AuthConfigError("principal id must be a safe identifier "
-                                  "(letters/digits/._@+-, max 128 chars)")
+                                  "(letters/digits/._@+-, max 64 chars)")
         if role not in ("user", "admin"):
             raise AuthConfigError(f"principal {pid!r} has invalid role; must be 'user' or 'admin'")
         if (not isinstance(projects, list)

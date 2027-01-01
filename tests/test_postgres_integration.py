@@ -991,9 +991,22 @@ def test_pg_audit_metadata_allowlist(pg):
             factory, tenant_id="acme",
             principal_id="Authorization: Basic dXNlcjpwYXNz",
             role="user", projects=["production"], created_by="ops")
+    # Token-shaped identity (raw URL-safe secret shape) rejected too.
+    import base64 as _b64
+    token = _b64.urlsafe_b64encode(
+        hashlib.sha256(b"fake").digest()).decode().rstrip("=")
+    for kwargs in ({"principal_id": token}, {"tenant_id": "sk-" + token},
+                   {"projects": [token]}, {"created_by": token}):
+        args = {"tenant_id": "acme", "principal_id": "bob",
+                "role": "user", "projects": ["production"],
+                "created_by": "ops"}
+        args.update(kwargs)
+        with pytest.raises(ValueError):
+            apikeys.create_api_key(factory, **args)
     rot = apikeys.rotate_api_key(factory, k["key_id"], created_by="ops")
     events = apikeys.list_audit_events(factory)
     assert k["api_key"] not in json.dumps(events)
     assert rot["api_key"] not in json.dumps(events)
     assert "Authorization: Basic" not in json.dumps(events)
+    assert token not in json.dumps(events)
     assert {"rotated_to": rot["key_id"]} in [e["detail"] for e in events]
