@@ -898,3 +898,14 @@ NOREPLICATION NOBYPASSRLS`, `CONNECT`/`CREATE` on the test database
 and `CREATE`/`USAGE` on `public`), and the tests connect only as
 that role. Locally, provision the same role in a disposable
 instance before running `-m postgres`.
+
+## Commit signing policy
+
+New commits to `main` should be SSH-signed and show as **Verified**
+on GitHub. CI identifies unsigned/unverified head commits via the
+GitHub API (`scripts/check_commit_signatures.py`, warning by default;
+set repo variable `REQUIRE_VERIFIED_COMMITS=1` to make it fail).
+No private signing key ever goes in this repo or CI. Published
+history is not rewritten to fake signatures. Setup, GitHub
+branch-protection enforcement, and lost/compromised-key recovery:
+[docs/COMMIT_SIGNING.md](docs/COMMIT_SIGNING.md).
