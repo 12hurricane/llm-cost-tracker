@@ -84,7 +84,7 @@ class BudgetReservation(Base):
     project_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     user_id: Mapped[str] = mapped_column(String(100), index=True, default="default")
     amount_usd: Mapped[Decimal] = mapped_column(Numeric(18, 8))
-    status: Mapped[str] = mapped_column(String(20), default="reserved", index=True)
+    status: Mapped[str] = mapped_column(String(30), default="reserved", index=True)  # "reconciliation_required" is 23 chars; PG enforces length, SQLite does not
     provider: Mapped[str | None] = mapped_column(String(50), nullable=True)
     model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     pricing_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -210,6 +210,12 @@ def _migrate(engine):
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_logs_scoped_idempotency "
                 "ON usage_logs (project_id, user_id, idempotency_key)"))
+        if engine.dialect.name == "postgresql" and insp.has_table("budget_reservations"):
+            # status was VARCHAR(20) but 'reconciliation_required' needs 23;
+            # SQLite ignored the length, PostgreSQL rejects the update.
+            conn.execute(text(
+                "ALTER TABLE budget_reservations "
+                "ALTER COLUMN status TYPE VARCHAR(30)"))
         if insp.has_table("alerts"):
             # Backfill period_start from created_at, dedupe, then enforce.
             rows = conn.execute(text(

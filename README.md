@@ -53,7 +53,11 @@ it was calculated with, so price changes never rewrite historical reports.
 pip install -r requirements.txt
 python demo.py                      # no API key, synthetic usage, in-memory DB
 uvicorn app.main:app --reload       # REST API + Swagger at /docs
-python -m pytest -q                 # tests
+python -m pytest -q -m "not postgres"   # SQLite unit tests
+# PostgreSQL integration/concurrency tests (real PG, independent engines;
+# the test database is wiped per test — never point at production):
+TEST_DATABASE_URL=postgresql+psycopg://costtracker:pass@localhost:5432/llm_cost_tracker_test \
+  python -m pytest -q -m postgres
 docker compose up --build           # API + PostgreSQL
 pip install "mcp[cli]" && python -m app.mcp_server   # MCP tools for agents
 ```
@@ -178,3 +182,28 @@ Accounting-correctness fixes from technical review:
   holds cannot starve later ones, and a concurrent settle cannot
   abort the batch. Repeat while `has_more`; listing supports
   `limit`/`offset`. Still never auto-releases.
+
+## Testing
+
+- **SQLite unit tests** (`-m "not postgres"`): cost math, pricing
+  versions/pinning, budgets, reservations, auth, recovery, migration.
+- **PostgreSQL integration tests** (`-m postgres`,
+  `tests/test_postgres_integration.py`): concurrent hard-budget
+  reservations, concurrent settlement, settle-vs-release,
+  idempotency races (same/different payload), recovery pagination
+  and recovery-vs-settlement, and migration from the legacy
+  global-idempotency schema — each worker on its own engine/session,
+  so only PostgreSQL row locking (`SELECT ... FOR UPDATE`) can pass.
+  They skip without `TEST_DATABASE_URL`, unless
+  `POSTGRES_TESTS_REQUIRED=1` (CI sets it: a missing database fails
+  instead of silently skipping). Start a local test DB with
+  `docker compose up -d db` and create a separate test database.
+- **CI** (`.github/workflows/tests.yml`) runs both suites, the
+  PostgreSQL one against a `postgres:16` service.
+
+Verified vs expected: both suites were executed (64 tests: 57 SQLite
++ 7 PostgreSQL against a real PostgreSQL server), and CI re-runs
+both on every push. The PostgreSQL suite immediately caught a real
+bug SQLite hid: `budget_reservations.status` was VARCHAR(20) but
+`reconciliation_required` is 23 characters — now VARCHAR(30), with a
+migration widening existing PostgreSQL databases.
