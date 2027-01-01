@@ -13,7 +13,7 @@ Local stdio transport only; do not expose over a network.
 import os
 
 from . import apikeys
-from .auth import AuthConfigError, principal_for_key
+from .auth import AuthConfigError, configured, principal_for_key, validate_auth_config
 from .service import CostTracker
 
 _tracker = None
@@ -41,7 +41,13 @@ def _principal():
         principal = apikeys.principal_for_db_key(tracker.session_factory, key)
         if principal is False:
             raise McpAuthError("invalid, revoked or expired MCP API key")
-        if principal is None:  # not a DB key: env principal / legacy key
+        if principal is not None:
+            # Match REST: a valid DB key does not bypass invalid env
+            # auth configuration when such configuration is present.
+            # Missing env config remains fine once DB keys exist.
+            if configured():
+                validate_auth_config()
+        else:  # not a DB key: env principal / legacy key
             principal = principal_for_key(key)
     except AuthConfigError as e:
         raise McpAuthError(f"invalid auth configuration: {e}") from e

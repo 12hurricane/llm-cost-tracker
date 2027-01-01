@@ -679,23 +679,64 @@ def test_pg_api_key_lifecycle(pg, monkeypatch):
 
 
 def test_pg_mcp_auth_tenant_isolation(pg, monkeypatch):
-    """v0.7 MCP tools on PostgreSQL: DB-key principal enforced, forged
-    tenant denied, revocation effective next call."""
+    """v0.7/v0.7.1 MCP tools on PostgreSQL: all five tools, DB-key
+    principal enforced, identical project/user ids isolated per tenant,
+    forged tenant denied, invalid env config not bypassed by a DB key,
+    revocation effective next call."""
     import app.tools as tools
     from app import apikeys
     for v in ("LLM_COST_TRACKER_API_KEY", "LLM_COST_TRACKER_ADMIN_API_KEY",
               "LLM_COST_TRACKER_PRINCIPALS_JSON"):
         monkeypatch.delenv(v, raising=False)
     tracker = pg(); tools._tracker = tracker
-    created = apikeys.create_api_key(
+    # Same principal id and project name in two tenants.
+    acme = apikeys.create_api_key(
         tracker.session_factory, tenant_id="acme", principal_id="alice",
         role="user", projects=["production"], created_by="ops")
-    monkeypatch.setenv("LLM_COST_TRACKER_MCP_API_KEY", created["api_key"])
+    globex = apikeys.create_api_key(
+        tracker.session_factory, tenant_id="globex", principal_id="alice",
+        role="user", projects=["production"], created_by="ops")
+    tracker.set_budget("project", "production", "10.00", tenant_id="acme")
+    tracker.set_budget("project", "production", "20.00", tenant_id="globex")
+
+    monkeypatch.setenv("LLM_COST_TRACKER_MCP_API_KEY", acme["api_key"])
+    assert tools.estimate_llm_cost(
+        "groq", "llama-3.1-8b-instant", prompt="hi")["provider"] == "groq"
     tools.log_llm_usage("groq", "llama-3.1-8b-instant", 1000, 0,
                         project_id="production")
     assert tools.get_project_spending("production")["requests"] == 1
-    with pytest.raises(tools.McpAuthError):
-        tools.get_project_spending("production", tenant_id="globex")
-    apikeys.revoke_api_key(tracker.session_factory, created["key_id"])
+    assert tools.get_user_spending("alice")["requests"] == 1
+    checks = tools.check_budget("production")["checks"]
+    assert len(checks) == 1 and checks[0]["tenant_id"] == "acme"
+    assert Decimal(checks[0]["limit_usd"]) == Decimal("10.00")
+    # Forged tenant on read, write, user-spending and budget check.
+    for call in (
+            lambda: tools.get_project_spending("production", tenant_id="globex"),
+            lambda: tools.get_user_spending("alice", tenant_id="globex"),
+            lambda: tools.check_budget("production", tenant_id="globex"),
+            lambda: tools.log_llm_usage("groq", "llama-3.1-8b-instant", 1, 1,
+                                        project_id="production",
+                                        tenant_id="globex")):
+        with pytest.raises(tools.McpAuthError):
+            call()
+
+    # Globex alice sees none of acme's usage/budget despite identical ids.
+    monkeypatch.setenv("LLM_COST_TRACKER_MCP_API_KEY", globex["api_key"])
+    assert tools.get_project_spending("production")["requests"] == 0
+    assert tools.get_user_spending("alice")["requests"] == 0
+    checks = tools.check_budget("production")["checks"]
+    assert len(checks) == 1 and checks[0]["tenant_id"] == "globex"
+    assert Decimal(checks[0]["limit_usd"]) == Decimal("20.00")
+
+    # v0.7.1: present-but-invalid env config fails closed even with a
+    # valid DB key (matching REST); missing env config remains fine.
+    monkeypatch.setenv("LLM_COST_TRACKER_MCP_API_KEY", acme["api_key"])
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", "not-json")
+    with pytest.raises(tools.McpAuthError, match="invalid auth configuration"):
+        tools.get_project_spending("production")
+    monkeypatch.delenv("LLM_COST_TRACKER_PRINCIPALS_JSON")
+    assert tools.get_project_spending("production")["requests"] == 1
+
+    apikeys.revoke_api_key(tracker.session_factory, acme["key_id"])
     with pytest.raises(tools.McpAuthError):
         tools.get_project_spending("production")

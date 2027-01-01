@@ -77,3 +77,20 @@ def test_db_key_revocation_effective_next_call(monkeypatch):
     apikeys.revoke_api_key(tracker.session_factory, created["key_id"])
     with pytest.raises(tools.McpAuthError):  # no stale cache, no env fallback
         tools.get_project_spending("production")
+
+
+def test_db_key_does_not_bypass_invalid_env_config(monkeypatch):
+    """v0.7.1: MCP matches REST — present-but-invalid env auth config
+    fails closed even with a valid DB key; missing env config is fine."""
+    tracker = _setup(monkeypatch, key="admin-key")
+    created = apikeys.create_api_key(tracker.session_factory, tenant_id="acme",
+                                     principal_id="alice", role="user",
+                                     projects=["production"], created_by="ops")
+    monkeypatch.setenv("LLM_COST_TRACKER_MCP_API_KEY", created["api_key"])
+    assert tools.get_project_spending("production")["requests"] == 0
+    monkeypatch.setenv("LLM_COST_TRACKER_PRINCIPALS_JSON", "not-json")
+    with pytest.raises(tools.McpAuthError, match="invalid auth configuration"):
+        tools.get_project_spending("production")
+    # Missing (not invalid) env config: DB key alone still authenticates.
+    monkeypatch.delenv("LLM_COST_TRACKER_PRINCIPALS_JSON")
+    assert tools.get_project_spending("production")["requests"] == 0

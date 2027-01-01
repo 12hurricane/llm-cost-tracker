@@ -538,3 +538,13 @@ Admin endpoints require an explicit `admin` principal.
 - Transport remains **local stdio only** — do not expose MCP over a
   network. Honest limits unchanged: admins are global root
   credentials; no rate limiting or key-management audit trail yet.
+
+## v0.7.1 — MCP env-config validation consistency
+
+- A valid DB-backed MCP key no longer bypasses present-but-invalid
+  environment auth configuration: MCP now validates env config when
+  it is present, exactly like REST, and fails closed on invalid
+  config. Missing env config remains acceptable once DB keys exist.
+- PostgreSQL MCP coverage expanded to all five tools, identical
+  project/user ids across tenants, cross-tenant write denial, and
+  the invalid-env-config case.
