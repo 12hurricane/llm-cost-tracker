@@ -825,3 +825,82 @@ def test_pg_composite_tenant_fks_and_api_key_audit(pg):
         "created", "auth_succeeded", "auth_failed", "rotated",
         "created", "revoked"]
     assert all(k["api_key"] not in json.dumps(e) for e in events)
+
+
+def test_pg_v082_audit_and_init_transaction_rollback(pg, monkeypatch):
+    """v0.8.2 on PostgreSQL: audit insert failure rolls back the
+    key operation; init failure in the second migration pass rolls
+    back create_all + first pass (one transaction)."""
+    import uuid
+    from sqlalchemy.exc import SQLAlchemyError
+    import app.store as store
+    from app import apikeys
+    t = pg()
+    sessions = t.session_factory
+    k = apikeys.create_api_key(sessions, tenant_id="acme",
+                               principal_id="alice", role="user",
+                               projects=["production"])
+    with sessions() as s:
+        s.execute(text(
+            "CREATE OR REPLACE FUNCTION fail_audit() RETURNS trigger "
+            "AS $$ BEGIN RAISE EXCEPTION 'no audit'; END $$ "
+            "LANGUAGE plpgsql"))
+        s.execute(text(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON "
+            "api_key_audit_events FOR EACH ROW "
+            "EXECUTE FUNCTION fail_audit()"))
+        s.commit()
+    with pytest.raises(SQLAlchemyError):
+        apikeys.rotate_api_key(sessions, k["key_id"])
+    with pytest.raises(SQLAlchemyError):
+        apikeys.revoke_api_key(sessions, k["key_id"])
+    keys = apikeys.list_api_keys(sessions)
+    assert [x["key_id"] for x in keys] == [k["key_id"]]
+    assert keys[0]["active"] is True
+    assert [e["event_type"] for e in apikeys.list_audit_events(sessions)] \
+        == ["created"]
+    with sessions() as s:
+        s.execute(text("DROP TRIGGER fail_audit ON api_key_audit_events"))
+        s.commit()
+    assert apikeys.principal_for_db_key(sessions, k["api_key"]) is not False
+
+    # Init atomicity in a fresh schema: predecessor budgets table,
+    # failure injected in the second pass (after create_all).
+    schema = f"test_v082_{uuid.uuid4().hex[:12]}"
+    engine = create_engine(URL)
+    try:
+        with engine.begin() as c:
+            c.execute(text(f'CREATE SCHEMA "{schema}"'))
+            c.execute(text(
+                f'CREATE TABLE "{schema}".budgets (id SERIAL PRIMARY KEY, '
+                "scope VARCHAR(20), scope_id VARCHAR(100), "
+                "period VARCHAR(20), limit_usd NUMERIC, "
+                "created_at TIMESTAMPTZ)"))
+        calls = {"n": 0}
+        real = store._ensure_audit_checks
+
+        def fail_second_pass(eng, conn, insp):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("injected second-pass failure")
+            return real(eng, conn, insp)
+
+        monkeypatch.setattr(store, "_ensure_audit_checks", fail_second_pass)
+        with pytest.raises(RuntimeError, match="injected"):
+            make_session_factory(_schema_url(schema))
+        monkeypatch.undo()
+        with engine.connect() as c:
+            tables = {r[0] for r in c.execute(text(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema=:s"), {"s": schema})}
+            cols = {r[0] for r in c.execute(text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema=:s AND table_name='budgets'"),
+                {"s": schema})}
+        assert tables == {"budgets"}  # create_all rolled back
+        assert "tenant_id" not in cols  # first pass rolled back
+        make_session_factory(_schema_url(schema))  # retry succeeds
+    finally:
+        with engine.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()

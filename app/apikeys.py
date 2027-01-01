@@ -206,7 +206,9 @@ def _audit_auth(s, row, event_type, reason=None):
     60s, so unauthenticated traffic cannot flood the trail, and only
     for a KNOWN key_id (unknown/malformed ids record nothing).
     Best-effort: an audit write failure never changes the auth
-    outcome. Caller commits."""
+    outcome. Caller commits. v0.8.2: the write runs in a SAVEPOINT
+    so its failure rolls back only the audit row, not the caller's
+    pending writes (e.g. the throttled last_used_at update)."""
     try:
         last = s.scalar(select(ApiKeyAuditEvent.created_at).where(
             ApiKeyAuditEvent.key_id == row.key_id,
@@ -214,12 +216,14 @@ def _audit_auth(s, row, event_type, reason=None):
             .order_by(ApiKeyAuditEvent.id.desc()).limit(1))
         if last is not None and (_now() - _aware(last)).total_seconds() <= 60:
             return
-        _audit(s, event_type, row,
-               row.principal_id if event_type == "auth_succeeded"
-               else "unauthenticated",
-               {"reason": reason} if reason else {})
+        with s.begin_nested():
+            _audit(s, event_type, row,
+                   row.principal_id if event_type == "auth_succeeded"
+                   else "unauthenticated",
+                   {"reason": reason} if reason else {})
+            s.flush()
     except Exception:
-        s.rollback()
+        pass  # savepoint already rolled the audit row back
 
 
 def principal_for_db_key(sessions, presented):

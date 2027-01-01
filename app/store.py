@@ -778,11 +778,21 @@ def _migrate_txn(engine, conn, insp):
     _ensure_audit_checks(engine, conn, insp)
 
 
-def _migrate(engine):
+def _migrate(engine, create_all=False):
+    """v0.8.2: optionally run create_all INSIDE the migration
+    transaction, between the two migration passes. Previously
+    make_session_factory ran migrate -> create_all -> migrate as
+    three separate commits, so a failure in the second pass left
+    freshly created tables (and the first pass) committed: a
+    partially migrated database. Now the whole initialisation
+    commits or rolls back as one."""
     insp = inspect(engine)
     if engine.dialect.name != "sqlite":
         with engine.begin() as conn:
             _migrate_txn(engine, conn, insp)
+            if create_all:
+                Base.metadata.create_all(bind=conn)
+                _migrate_txn(engine, conn, inspect(conn))
         return
     # SQLite documented rebuild procedure (v0.5.3): foreign_keys can
     # only be toggled outside a transaction, and DROP TABLE on a
@@ -844,6 +854,9 @@ def _migrate(engine):
                         raise
                     before = None
                 _migrate_txn(engine, txn, insp)
+                if create_all:
+                    Base.metadata.create_all(bind=txn)
+                    _migrate_txn(engine, txn, inspect(txn))
                 after = {tuple(r) for r in txn.execute(
                     text("PRAGMA foreign_key_check")).fetchall()}
                 introduced = after if before is None else after - before
@@ -895,22 +908,17 @@ def make_session_factory(database_url: str | None = None):
                     "SELECT pg_advisory_lock(:k)"), {"k": _MIGRATION_LOCK_KEY})
                 lock_conn.commit()
                 try:
-                    # v0.8: migrate existing tables BEFORE create_all
-                    # so a fresh child table's composite FK references
-                    # an already-upgraded parent (tenant column +
-                    # (tenant_id, id) unique), then migrate again for
-                    # anything create_all just added. Both passes are
-                    # idempotent and run under the advisory lock.
-                    _migrate(engine)
-                    Base.metadata.create_all(engine)
-                    _migrate(engine)
+                    # v0.8/v0.8.2: migrate existing tables BEFORE
+                    # create_all (fresh child composite FKs reference
+                    # already-upgraded parents), then migrate again
+                    # for anything create_all added — all in ONE
+                    # transaction under the advisory lock.
+                    _migrate(engine, create_all=True)
                 finally:
                     lock_conn.execute(text(
                         "SELECT pg_advisory_unlock(:k)"),
                         {"k": _MIGRATION_LOCK_KEY})
                     lock_conn.commit()
         else:
-            _migrate(engine)  # upgrade existing tables first (see above)
-            Base.metadata.create_all(engine)
-            _migrate(engine)
+            _migrate(engine, create_all=True)
     return sessionmaker(bind=engine, expire_on_commit=False)

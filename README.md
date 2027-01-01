@@ -617,3 +617,22 @@ implementation, then regression tests.
   upgraded DBs by migration (PostgreSQL `ADD CONSTRAINT`, SQLite
   rebuild); violating pre-existing rows fail migration closed
   with counts and rollback, never silently rewritten.
+
+## v0.8.2 — Migration/audit transaction integrity
+
+- **Initialisation is one transaction.** Previously startup ran
+  migrate → `create_all` → migrate as three separate commits, so a
+  failure in the second migration pass left freshly created tables
+  and the first pass committed — a partially migrated database.
+  Now `create_all` runs inside the migration transaction between
+  the two passes (PostgreSQL advisory lock and the SQLite
+  `BEGIN IMMEDIATE`/foreign-keys procedure unchanged); any failure
+  rolls back everything, and restarting retries cleanly.
+- **Key operations and their audit events are atomic** (tested
+  with a database trigger that aborts audit inserts): if the audit
+  write fails, create/revoke/rotate do not happen — no unaudited
+  key, revocation or half-rotation.
+- **Sampled auth audit is savepoint-isolated:** a failed
+  `auth_succeeded`/`auth_failed` write rolls back only itself, not
+  the throttled `last_used_at` update, and never changes the auth
+  outcome.
