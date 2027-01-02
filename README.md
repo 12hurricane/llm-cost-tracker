@@ -9,6 +9,37 @@ manual configuration — verify against the provider's pricing page before
 relying on them. Provider-reported usage is not necessarily the final invoice
 (discounts, credits and taxes may differ).
 
+## What is implemented (evidence map)
+
+| Capability | Implementation | Evidence |
+|---|---|---|
+| **Budget reservations** | SDK flow estimate → atomic reserve → provider → settle. Reserve checks spent + active reservations + estimate against the hard limit under lock / PostgreSQL row lock; reservation pins provider/model/`pricing_version`; settlement is atomic and idempotent; only confirmed provider rejection releases the hold, ambiguous failures become `reconciliation_required`. | `app/service.py`, `app/sdk.py`; `tests/test_reservations.py`, `tests/test_sdk_ambiguous_failure.py`, PostgreSQL concurrency tests |
+| **Tenant isolation** | `tenant_id` on usage logs, budgets, reservations and alerts; tenant-scoped idempotency and budget uniqueness; composite tenant foreign keys (`alerts→budgets`, `usage_logs↔budget_reservations`) so direct SQL cannot create cross-tenant references. | `app/models.py`, service-layer tenant filters; `tests/test_tenant_isolation.py`, `tests/test_v08_tenant_fk_audit.py`, `tests/test_v081_fk_proof_audit.py` |
+| **Tenant-scoped API keys** | DB-backed `lct_<key_id>.<secret>` keys: only SHA-256 hash stored, plaintext shown once, tenant/principal/role/projects/expiry on the row, fresh check every request (revocation effective next request), rotate/revoke/expire, short-lived global admin keys (default 30d, cap 90d) + emergency revoke. Env principals/legacy keys remain as bootstrap/break-glass. Admins are explicit global root — no tenant-scoped admin. | `app/auth.py`, `app/apikeys.py` (see v0.6–v0.9.4 below); `tests/test_v06_api_keys.py`, `tests/test_tenant_auth.py`, `tests/test_v094_admin_key_expiry.py` |
+| **Audit + rate limiting** | Append-only API-key audit events with strict metadata allowlist, identity withholding, and a SHA-256 hash chain with verify endpoint (tamper-evidence, needs external anchoring to detect full rewrite). DB-backed fixed-window rate limits per scope (auth failures, admin ops/reads/writes, usage ingest, queries), 429 + `Retry-After`, fail-closed 503. | v0.8–v0.9.5 below; `tests/test_v095_audit_hash_chain.py`, `tests/test_v093_rate_limit_coverage.py` |
+| **MCP** | 5 tools, authenticated per call from `LLM_COST_TRACKER_MCP_API_KEY`, tenant from principal never arguments, local stdio only. | `app/mcp_server.py`, `app/tools.py`; `tests/test_v07_mcp_auth.py` |
+
+## Testing evidence (categories, not just counts)
+
+Latest verified CI milestone before this documentation update:
+commit `9d56ca7`, GitHub Actions run `53244576016` — **291 SQLite +
+28 PostgreSQL = 319 passed**. Test count alone is not a quality claim;
+what the suites protect:
+
+- **SQLite suite** (`-m "not postgres"`): cost/pricing math and version
+  pinning, reservations/settlement/idempotency, tenant isolation and
+  composite-FK rejection, API-key lifecycle, audit allowlist/hash chain,
+  rate limits, MCP auth, migration atomicity (incl. SQLite FK/DDL
+  rollback), PG test-safety URL validation, cleanup failure injection.
+- **PostgreSQL suite** (`-m postgres`, real `postgres:16` in CI,
+  least-privilege role): concurrent hard-budget reservations and
+  settlement races, idempotency races, same-project cross-tenant
+  isolation, multiprocess first-startup migration, SDK ambiguous-failure
+  lifecycle, live owner-role-membership rejection, cleanup
+  transaction-poisoning regression. SQLite passing does **not** prove
+  PostgreSQL correctness — that is why both suites run in CI.
+- No coverage percentage is claimed; none is measured in CI.
+
 ## Architecture
 
 ```
@@ -203,9 +234,9 @@ Accounting-correctness fixes from technical review:
 - **CI** (`.github/workflows/tests.yml`) runs both suites, the
   PostgreSQL one against a `postgres:16` service.
 
-Verified vs expected: both suites were executed (64 tests: 57 SQLite
-+ 7 PostgreSQL against a real PostgreSQL server), and CI re-runs
-both on every push. The PostgreSQL suite immediately caught a real
+Verified vs expected: both suites are executed in CI on every push
+(latest verified milestone: 291 SQLite + 28 PostgreSQL at `9d56ca7`,
+see Testing evidence above). The PostgreSQL suite immediately caught a real
 bug SQLite hid: `budget_reservations.status` was VARCHAR(20) but
 `reconciliation_required` is 23 characters — now VARCHAR(30), with a
 migration widening existing PostgreSQL databases.
