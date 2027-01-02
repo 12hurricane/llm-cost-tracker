@@ -237,3 +237,38 @@ def verified_engine(url, create_engine_fn, environ=None):
         engine.dispose()
         raise
     return engine
+
+
+def best_effort_cleanup(engine, statements, body_error=None,
+                        label="cleanup"):
+    """Attempt every cleanup statement; always dispose ``engine``.
+
+    A failed statement (or a failed cleanup connection) never stops
+    the remaining statements, and disposal runs even then. Cleanup
+    failures are surfaced, never silently lost: with no primary
+    error they raise ``AssertionError`` listing every failure; with
+    a primary ``body_error`` they are attached to it via
+    ``add_note`` so the original exception is preserved unchanged.
+    """
+    from sqlalchemy import text
+    cleanup_errors = []
+    try:
+        try:
+            with engine.connect() as conn:
+                for stmt in statements:
+                    try:
+                        conn.execute(text(stmt))
+                    except Exception as exc:
+                        cleanup_errors.append(f"{stmt}: {exc!r}")
+        except Exception as exc:
+            cleanup_errors.append(f"cleanup connection: {exc!r}")
+    finally:
+        try:
+            engine.dispose()
+        except Exception as exc:
+            cleanup_errors.append(f"bootstrap dispose: {exc!r}")
+    if cleanup_errors:
+        detail = f"{label} failed: " + "; ".join(cleanup_errors)
+        if body_error is None:
+            raise AssertionError(detail)
+        body_error.add_note(detail)

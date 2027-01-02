@@ -25,7 +25,8 @@ from sqlalchemy import create_engine, text
 
 from app.service import BudgetExceededError, CostTracker
 from app.store import Base, BudgetReservation, make_session_factory
-from pg_test_safety import validate_test_database_url, verified_engine
+from pg_test_safety import (best_effort_cleanup,
+                            validate_test_database_url, verified_engine)
 
 URL = os.getenv("TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.postgres
@@ -1550,29 +1551,10 @@ def test_pg_live_owner_role_membership_rejected():
         # strand the roles), and the bootstrap engine is disposed
         # even if connecting for cleanup fails. Cleanup failures are
         # surfaced, but never mask the primary test failure.
-        cleanup_errors = []
-        try:
-            try:
-                with boot.connect() as c:
-                    for stmt in (
-                            f'DROP DATABASE IF EXISTS "{member_db}" '
-                            'WITH (FORCE)',
-                            f'DROP ROLE IF EXISTS "{member}"',
-                            f'DROP ROLE IF EXISTS "{owner}"'):
-                        try:
-                            c.execute(text(stmt))
-                        except Exception as exc:
-                            cleanup_errors.append(f"{stmt}: {exc!r}")
-            except Exception as exc:
-                cleanup_errors.append(f"cleanup connection: {exc!r}")
-        finally:
-            try:
-                boot.dispose()
-            except Exception as exc:
-                cleanup_errors.append(f"bootstrap dispose: {exc!r}")
-        if cleanup_errors:
-            detail = ("owner-membership test cleanup failed: "
-                      + "; ".join(cleanup_errors))
-            if body_error is None:
-                raise AssertionError(detail)
-            body_error.add_note(detail)
+        best_effort_cleanup(
+            boot,
+            (f'DROP DATABASE IF EXISTS "{member_db}" WITH (FORCE)',
+             f'DROP ROLE IF EXISTS "{member}"',
+             f'DROP ROLE IF EXISTS "{owner}"'),
+            body_error=body_error,
+            label="owner-membership test cleanup")
