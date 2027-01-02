@@ -915,10 +915,16 @@ role/database names it creates (`lct_owner_role_test`,
 `lct_owner_member_test`, `llm_cost_tracker_owner_test`) are reserved
 for this test and dropped unconditionally — another reason the
 bootstrap URL must only ever point at a disposable instance.
-Cleanup is best-effort per statement (a failed database drop does
-not strand the roles), the bootstrap engine is always disposed, and
-cleanup failures are reported without masking a primary test
-failure. With `POSTGRES_TESTS_REQUIRED=1` a missing bootstrap URL
+Cleanup is best-effort per statement, each on its own
+connection/transaction — on PostgreSQL a failed statement aborts
+its transaction, so reusing that connection would poison every
+later DROP ("current transaction is aborted"); a failed database
+drop therefore does not strand the roles. The bootstrap engine is
+always disposed, and cleanup failures are reported without
+masking a primary test failure. This is covered by
+poisoning-model failure-injection tests
+(`tests/test_cleanup_failure_injection.py`) and a live PostgreSQL
+test (`test_pg_cleanup_failed_drop_does_not_poison_later_drops`). With `POSTGRES_TESTS_REQUIRED=1` a missing bootstrap URL
 fails loudly instead of skipping.
 
 The `pg` fixture disposes every engine pool it creates (idle pools

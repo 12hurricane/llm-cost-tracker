@@ -1558,3 +1558,53 @@ def test_pg_live_owner_role_membership_rejected():
              f'DROP ROLE IF EXISTS "{owner}"'),
             body_error=body_error,
             label="owner-membership test cleanup")
+
+
+def test_pg_cleanup_failed_drop_does_not_poison_later_drops():
+    """Live proof: a failed cleanup DROP must not abort later DROPs.
+
+    On PostgreSQL a failed statement poisons its transaction; if
+    cleanup reused that connection, the probe-table DROPs below
+    would fail with "current transaction is aborted" and the tables
+    would survive. best_effort_cleanup uses a fresh
+    connection/transaction per statement, so they must be gone.
+    Runs as the least-privilege test role on the disposable test
+    database (verified_engine guard first); probe tables only.
+    """
+    setup = verified_engine(URL, create_engine)
+    try:
+        with setup.begin() as c:
+            c.execute(text("DROP TABLE IF EXISTS "
+                           "public.cleanup_probe_a"))
+            c.execute(text("DROP TABLE IF EXISTS "
+                           "public.cleanup_probe_b"))
+            c.execute(text("CREATE TABLE public.cleanup_probe_a "
+                           "(id INTEGER)"))
+            c.execute(text("CREATE TABLE public.cleanup_probe_b "
+                           "(id INTEGER)"))
+    finally:
+        setup.dispose()
+
+    # Default isolation (not AUTOCOMMIT): the poisoning case.
+    engine = verified_engine(URL, create_engine)
+    with pytest.raises(AssertionError) as ei:
+        best_effort_cleanup(
+            engine,
+            # No IF EXISTS: genuinely fails on the live server.
+            ("DROP TABLE public.cleanup_probe_missing",
+             "DROP TABLE public.cleanup_probe_a",
+             "DROP TABLE public.cleanup_probe_b"),
+            label="cleanup poisoning probe")
+    assert "cleanup_probe_missing" in str(ei.value)
+    assert "transaction is aborted" not in str(ei.value)
+
+    check = verified_engine(URL, create_engine)
+    try:
+        with check.connect() as c:
+            remaining = c.execute(text(
+                "SELECT count(*) FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name IN "
+                "('cleanup_probe_a', 'cleanup_probe_b')")).scalar()
+        assert remaining == 0, "later cleanup DROPs were poisoned"
+    finally:
+        check.dispose()

@@ -243,25 +243,33 @@ def best_effort_cleanup(engine, statements, body_error=None,
                         label="cleanup"):
     """Attempt every cleanup statement; always dispose ``engine``.
 
-    A failed statement (or a failed cleanup connection) never stops
-    the remaining statements, and disposal runs even then. Cleanup
-    failures are surfaced, never silently lost: with no primary
-    error they raise ``AssertionError`` listing every failure; with
-    a primary ``body_error`` they are attached to it via
-    ``add_note`` so the original exception is preserved unchanged.
+    Each statement runs on its OWN connection in its OWN
+    transaction (``engine.begin()`` per statement). This matters on
+    PostgreSQL: a failed statement aborts the current transaction,
+    and every later statement on that connection then fails with
+    "current transaction is aborted" until rollback — catching the
+    exception does not restore the transaction. (Verified against
+    real PostgreSQL; an AUTOCOMMIT engine happens not to poison,
+    but this helper must not rely on the caller's isolation level.)
+    With a fresh transaction per statement, a failed DROP rolls
+    back alone and the next statement starts clean; a failed
+    connection attempt likewise only loses that one statement.
+
+    Cleanup failures are surfaced, never silently lost: with no
+    primary error they raise ``AssertionError`` listing every
+    failure; with a primary ``body_error`` they are attached to it
+    via ``add_note`` so the original exception is preserved
+    unchanged. Disposal runs even if every statement fails.
     """
     from sqlalchemy import text
     cleanup_errors = []
     try:
-        try:
-            with engine.connect() as conn:
-                for stmt in statements:
-                    try:
-                        conn.execute(text(stmt))
-                    except Exception as exc:
-                        cleanup_errors.append(f"{stmt}: {exc!r}")
-        except Exception as exc:
-            cleanup_errors.append(f"cleanup connection: {exc!r}")
+        for stmt in statements:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text(stmt))
+            except Exception as exc:
+                cleanup_errors.append(f"{stmt}: {exc!r}")
     finally:
         try:
             engine.dispose()
